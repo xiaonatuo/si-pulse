@@ -14,7 +14,7 @@ const SIDE_WIDTH: i32 = 48;
 const SIDE_ROW: i32 = 52;
 
 /// 榜单直接使用系统配色，不继承悬浮监控条的手选颜色和透明度。
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Palette {
     pub background: u32,
     text: u32,
@@ -370,28 +370,73 @@ impl Drop for Canvas {
     }
 }
 
-fn percent(value: Option<f64>) -> String {
-    value.map_or_else(|| "—".into(), |p| format!("{p:.0}%"))
+/// 与原来的零位小数格式化一致，恰好在中间时取偶数。比较画面时无需分配字符串。
+fn rounded(value: Option<f64>) -> Option<u8> {
+    value.map(|p| p.round_ties_even() as u8)
 }
 
-/// 监控条使用当前帧已经确定的背景和前景，绘制时不再读取系统设置。
-pub fn bar(
-    hwnd: HWND,
-    at: POINT,
+/// 无效读数仍显示破折号，不能与有效的 0% 混淆。
+fn percent(value: Option<u8>) -> String {
+    value.map_or_else(|| "—".into(), |p| format!("{p}%"))
+}
+
+/// 只记录决定监控条最终画面和位置的输入，不持有位图或绘图资源。
+#[derive(Debug, PartialEq, Eq)]
+pub struct BarFrame {
+    x: i32,
+    y: i32,
     dpi: u32,
     vertical: bool,
     style: BarStyle,
-    sample: &Sample,
+    cpu: Option<u8>,
+    memory: Option<u8>,
     selected: Option<Metric>,
-) -> bool {
+}
+
+impl BarFrame {
+    /// 取整结果同时用于比较和绘制，读数的小数部分变化不一定需要重绘。
+    pub fn new(
+        at: POINT,
+        dpi: u32,
+        vertical: bool,
+        style: BarStyle,
+        sample: &Sample,
+        selected: Option<Metric>,
+    ) -> Self {
+        Self {
+            x: at.x,
+            y: at.y,
+            dpi,
+            vertical,
+            style,
+            cpu: rounded(sample.cpu),
+            memory: rounded(sample.memory),
+            selected,
+        }
+    }
+
+    /// 拖动会直接移动窗口，必须同时核对实际位置和缩放后的尺寸。
+    pub fn matches_rect(&self, actual: RECT) -> bool {
+        let (width, height) = size(self.dpi, self.vertical);
+        actual.left == self.x
+            && actual.top == self.y
+            && actual.right == self.x + width
+            && actual.bottom == self.y + height
+    }
+}
+
+/// 监控条使用当前帧已经确定的背景和前景，绘制时不再读取系统设置。
+pub fn bar(hwnd: HWND, frame: &BarFrame) -> bool {
+    let style = &frame.style;
+    let vertical = frame.vertical;
     let text = style.text;
     let (width, height) = dimensions(vertical);
-    let Some(mut c) = Canvas::new(width, height, dpi, style.background, style.opacity) else {
+    let Some(mut c) = Canvas::new(width, height, frame.dpi, style.background, style.opacity) else {
         return false;
     };
     for (index, amount, metric) in [
-        (0, sample.cpu, Metric::Cpu),
-        (1, sample.memory, Metric::Memory),
+        (0, frame.cpu, Metric::Cpu),
+        (1, frame.memory, Metric::Memory),
     ] {
         let (number, underline) = if vertical {
             let top = index * SIDE_ROW;
@@ -410,7 +455,7 @@ pub fn bar(
         };
         c.text(number, &percent(amount), 0, text, DT_CENTER);
         // 下划线与当前打开的榜单对应，不随鼠标移动切换。
-        if selected == Some(metric) {
+        if frame.selected == Some(metric) {
             c.line(underline, text, 180);
         }
     }
@@ -419,7 +464,13 @@ pub fn bar(
     } else {
         c.line([CELL, 9, CELL + 1, LINE - 9], text, 76);
     }
-    c.present(hwnd, at)
+    c.present(
+        hwnd,
+        POINT {
+            x: frame.x,
+            y: frame.y,
+        },
+    )
 }
 
 /// 优先在监控条上方显示，靠近屏幕上边缘时翻到下方，避免覆盖鼠标。
@@ -484,7 +535,13 @@ pub fn panel(
         return false;
     };
     c.text([16, 6, 257, 45], title, 16, colors.text, DT_LEFT);
-    c.text([260, 6, 347, 45], &percent(total), 20, accent, DT_RIGHT);
+    c.text(
+        [260, 6, 347, 45],
+        &percent(rounded(total)),
+        20,
+        accent,
+        DT_RIGHT,
+    );
     c.text([16, 45, 162, 70], "进程", 12, colors.muted, DT_LEFT);
     let memory = metric == Metric::Memory;
     let pid_right = if memory { 208 } else { 262 };
@@ -544,6 +601,59 @@ pub fn panel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 画面只比较显示出的整数，仍需区分缺失值和选中标记。
+    #[test]
+    fn bar_frame_compares_displayed_values_and_selection() {
+        let frame = |cpu, memory, selected| {
+            BarFrame::new(
+                POINT::default(),
+                96,
+                false,
+                palette(true).bar_style(&Settings::default()),
+                &Sample {
+                    cpu,
+                    memory,
+                    ..Sample::default()
+                },
+                selected,
+            )
+        };
+        let initial = frame(Some(2.1), Some(63.9), None);
+        assert_eq!(initial, frame(Some(2.5), Some(64.5), None));
+        assert_ne!(initial, frame(Some(2.6), Some(64.0), None));
+        assert_ne!(initial, frame(Some(2.0), Some(64.6), None));
+        assert_ne!(initial, frame(Some(2.0), Some(64.0), Some(Metric::Cpu)));
+        assert_ne!(frame(None, None, None), frame(Some(0.0), None, None));
+        for value in [0.5, 1.5, 2.5, 99.5] {
+            assert_eq!(percent(rounded(Some(value))), format!("{value:.0}%"));
+        }
+    }
+
+    /// 拖动后的实际位置或尺寸与目标不同，即使上一帧内容相同也不能跳过提交。
+    #[test]
+    fn bar_frame_requires_matching_window_bounds() {
+        let frame = BarFrame::new(
+            POINT { x: -100, y: 12 },
+            144,
+            true,
+            palette(false).bar_style(&Settings::default()),
+            &Sample::default(),
+            None,
+        );
+        let mut actual = RECT {
+            left: -100,
+            top: 12,
+            right: -28,
+            bottom: 168,
+        };
+        assert!(frame.matches_rect(actual));
+        actual.left += 1;
+        actual.right += 1;
+        assert!(!frame.matches_rect(actual));
+        actual.left -= 1;
+        assert!(!frame.matches_rect(actual));
+    }
 
     /// 浅深两套配色均使用中性底色，正文、辅助文字和两种强调色与底色明暗相反。
     #[test]

@@ -30,55 +30,68 @@ extern "system" {
     ) -> i32;
 }
 
-/// 复用对齐的快照缓冲区。进程标识包含创建时间，避免 PID 复用造成错误差分。
+/// 监控条和榜单分别保存整机时间基线，默认只采集监控条需要的两项指标。
+#[derive(Default)]
 pub struct Sampler {
-    buffer: Vec<u64>,
     previous_cpu: Option<CpuTimes>,
-    previous_processes: HashMap<(u32, u64), u64>,
+    processes: Option<ProcessHistory>,
+}
+
+/// 仅在榜单打开期间复用对齐的快照缓冲区和上次进程时间。
+struct ProcessHistory {
+    buffer: Vec<u64>,
+    ticks: HashMap<(u32, u64), u64>,
 }
 
 impl Sampler {
-    /// 首帧即可显示内存；CPU 需要两次相邻的有效采样。
-    pub fn new() -> Self {
+    /// 独立采集榜单，关闭时连同缓冲区和差分基线一起释放。
+    pub fn for_panel() -> Self {
         Self {
-            buffer: vec![0; 128 * 1024],
+            processes: Some(ProcessHistory {
+                buffer: vec![0; 128 * 1024],
+                ticks: HashMap::new(),
+            }),
             previous_cpu: None,
-            previous_processes: HashMap::new(),
         }
     }
 
-    /// 每次仅查询一份进程快照，不打开进程句柄，也不假设定时器精确间隔一秒。
+    /// 忙碌时间和总时间取同一对相邻读数；读取失败也要切断旧基线。
+    fn update_cpu(&mut self, now: Option<CpuTimes>) -> Option<(u64, u64)> {
+        let last = std::mem::replace(&mut self.previous_cpu, now)?;
+        let now = now?;
+        let total = now.total.checked_sub(last.total)?;
+        let idle = now.idle.checked_sub(last.idle)?;
+        (total != 0).then_some((total.checked_sub(idle)?, total))
+    }
+
+    /// 监控条到整机指标为止；榜单的两种排行共用一次进程快照。
     pub fn sample(&mut self) -> Sample {
-        let now = cpu_times();
-        let processes = process_snapshot(&mut self.buffer);
+        let cpu = self.update_cpu(cpu_times());
         let memory = physical_memory();
-        let cpu = now.zip(self.previous_cpu).and_then(|(now, last)| {
-            let total = now.total.checked_sub(last.total)?;
-            let idle = now.idle.checked_sub(last.idle)?;
-            Some((total.checked_sub(idle)?, total))
-        });
-        self.previous_cpu = now;
         let mut sample = Sample {
             cpu: cpu.and_then(|(used, total)| percent(used, total)),
             memory: memory.and_then(|(used, total)| percent(used, total)),
             ..Sample::default()
         };
 
-        // 快照失败时保留系统指标，丢弃旧进程基线，防止跨帧差分。
-        let Some(processes) = processes else {
-            self.previous_processes.clear();
+        let Some(history) = &mut self.processes else {
+            return sample;
+        };
+        // 快照失败时保留本次整机指标，但下次必须重新建立一对同步的基线。
+        let Some(processes) = process_snapshot(&mut history.buffer) else {
+            self.previous_cpu = None;
+            history.ticks.clear();
             return sample;
         };
         if let Some((_, total)) = cpu {
-            sample.cpu_rows = top_ten(&processes, total, |p| {
-                p.ticks.checked_sub(*self.previous_processes.get(&p.id)?)
-            });
+            sample.cpu_rows = top_ten(&processes, total, |p| p.ticks_since(&history.ticks));
         }
         if let Some((_, total)) = memory {
             sample.memory_rows = top_ten(&processes, total, |p| Some(p.bytes));
         }
-        self.previous_processes.clear();
-        self.previous_processes
+        history.ticks.clear();
+        history
+            .ticks
             .extend(processes.iter().map(|p| (p.id, p.ticks)));
         sample
     }
@@ -172,6 +185,13 @@ struct Process<'a> {
     ticks: u64,
     bytes: u64,
     name: &'a [u16],
+}
+
+impl Process<'_> {
+    /// PID 和创建时间必须同时匹配，不能把已退出进程的累计时间算到新进程。
+    fn ticks_since(&self, previous: &HashMap<(u32, u64), u64>) -> Option<u64> {
+        self.ticks.checked_sub(*previous.get(&self.id)?)
+    }
 }
 
 /// 进程和线程数可能在查询间变化；按返回长度预留余量并限制重试次数。
@@ -286,6 +306,53 @@ fn top_ten(
 mod tests {
     use super::*;
 
+    /// 常驻采样既不创建进程历史，也不给两榜分配行空间。
+    #[test]
+    fn bar_sampling_has_no_process_state() {
+        let mut sampler = Sampler::default();
+        for _ in 0..2 {
+            let sample = sampler.sample();
+            assert!(sampler.processes.is_none());
+            assert_eq!(sample.cpu_rows.capacity(), 0);
+            assert_eq!(sample.memory_rows.capacity(), 0);
+        }
+    }
+
+    /// 监控条秒级读数落在榜单的两次读数之间，不能截短榜单的整机分母。
+    #[test]
+    fn cpu_windows_are_independent_and_require_valid_deltas() {
+        let mut bar = Sampler::default();
+        let mut panel = Sampler::for_panel();
+        let times = |total, idle| Some(CpuTimes { total, idle });
+        assert_eq!(bar.update_cpu(times(100, 60)), None);
+        assert_eq!(panel.update_cpu(times(190, 120)), None);
+        assert_eq!(bar.update_cpu(times(200, 130)), Some((30, 100)));
+        assert_eq!(panel.update_cpu(times(210, 136)), Some((4, 20)));
+        // 总时间未增长、空闲增量超过总增量或缺了一帧，都不能产生有效占比。
+        assert_eq!(panel.update_cpu(times(210, 136)), None);
+        assert_eq!(panel.update_cpu(times(220, 147)), None);
+        assert_eq!(panel.update_cpu(None), None);
+        assert_eq!(panel.update_cpu(times(250, 160)), None);
+    }
+
+    /// PID 复用和计时回退都不参与 CPU 排名；同值跨过第十名时优先保留小 PID。
+    #[test]
+    fn cpu_ranking_checks_identity_and_breaks_ties_by_pid() {
+        let previous = (1..=13).map(|pid| ((pid, 42), 30)).collect();
+        let data: Vec<_> = (1..=13)
+            .rev()
+            .map(|pid| Process {
+                id: (pid, if pid == 1 { 43 } else { 42 }),
+                ticks: if pid == 2 { 10 } else { 50 },
+                bytes: 0,
+                name: &[],
+            })
+            .collect();
+        let rows = top_ten(&data, 200, |p| p.ticks_since(&previous));
+        assert!(rows.iter().map(|row| row.pid).eq(3..=12));
+        assert!(rows.iter().all(|row| row.percent == 10.0));
+    }
+
     /// 百分比使用整机分母，不能按前十进程总和归一化。
     #[test]
     fn ranks_only_the_ten_largest() {
@@ -307,8 +374,11 @@ mod tests {
     /// 首帧无 CPU 基线，第二帧的每个榜单应有真实的进程标识及有效占比。
     #[test]
     fn collects_live_processes() {
-        let mut sampler = Sampler::new();
-        assert!(sampler.sample().cpu.is_none());
+        let mut sampler = Sampler::for_panel();
+        let first = sampler.sample();
+        assert!(first.cpu.is_none());
+        assert!(first.cpu_rows.is_empty());
+        assert_eq!(first.memory_rows.len(), 10);
         std::thread::sleep(std::time::Duration::from_millis(180));
         let s = sampler.sample();
         for value in [s.cpu, s.memory] {

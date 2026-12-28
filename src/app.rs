@@ -2,13 +2,14 @@ use crate::{
     config,
     metrics::Sampler,
     model::{Metric, Position, Sample, Settings},
-    render::{self, Icon},
+    render::{self, BarFrame, Icon},
     shell::{self, Action},
     taskbar,
 };
 use std::{
     cell::RefCell,
     ptr::{null, null_mut},
+    time::{Duration, Instant},
 };
 use windows_sys::{
     core::{w, PCWSTR},
@@ -24,7 +25,10 @@ const CLASS: PCWSTR = w!("SiPulse.Strip");
 const RESTORE: u32 = WM_APP + 21;
 const CHECK_PANEL: u32 = WM_APP + 22;
 const TICK: usize = 1;
+const PANEL_TIMER: usize = 2;
 const PRESS_TIMER: usize = 3;
+const INTERVAL: Duration = Duration::from_secs(1);
+const FIRST_CPU: Duration = Duration::from_millis(200);
 
 thread_local! {
     // 所有窗口操作都在消息线程内完成，模态菜单重入时不重复借用状态。
@@ -165,7 +169,30 @@ impl Press {
     }
 }
 
-/// 两个窗口共用同一帧采样，通知区图标不随监控条显隐销毁。
+/// 榜单独占进程采样、排行和刷新时间，收起时一起释放。
+struct Panel {
+    metric: Metric,
+    sampler: Sampler,
+    sample: Sample,
+    next_sample: Instant,
+    // 整机定时器只在锚点、缩放或主题变化时重绘榜单，换榜或新采样时清空。
+    drawn: Option<([i32; 4], u32, render::Palette)>,
+}
+
+impl Panel {
+    /// 切换指标复用当前快照；首次请求 CPU 可提前刷新，重复单击不能推迟原定时间。
+    fn select(&mut self, metric: Metric, now: Instant) {
+        if self.metric != metric {
+            self.metric = metric;
+            self.drawn = None;
+        }
+        if metric == Metric::Cpu && self.sample.cpu_rows.is_empty() {
+            self.next_sample = self.next_sample.min(now + FIRST_CPU);
+        }
+    }
+}
+
+/// 监控条定时采集整机数据，通知区图标不随监控条显隐销毁。
 struct App {
     bar: HWND,
     popup: HWND,
@@ -177,7 +204,8 @@ struct App {
     settings: Settings,
     sampler: Sampler,
     sample: Sample,
-    selected: Option<Metric>,
+    last_bar: Option<BarFrame>,
+    panel: Option<Panel>,
     press: Option<Press>,
     menu_open: bool,
 }
@@ -188,9 +216,55 @@ impl App {
         self.tray_registered = shell::add_icon(self.bar, self.tray.0);
     }
 
-    /// 清除选中标记；重复的失焦消息不再隐藏或重绘窗口。
+    /// 初次打开只取一次快照，内存可立即显示，CPU 在等待提示期间积累差分。
+    fn open_panel(&mut self, metric: Metric) {
+        let panel = self.panel.get_or_insert_with(|| {
+            let mut sampler = Sampler::for_panel();
+            let sample = sampler.sample();
+            Panel {
+                metric,
+                sampler,
+                sample,
+                next_sample: Instant::now() + INTERVAL,
+                drawn: None,
+            }
+        });
+        panel.select(metric, Instant::now());
+        self.repaint();
+        self.arm_panel_timer();
+    }
+
+    /// 按剩余时间重设同一个定时器；向上取整，避免不足一毫秒时提前触发。
+    fn arm_panel_timer(&mut self) {
+        let Some(panel) = &self.panel else { return };
+        let delay = panel.next_sample.saturating_duration_since(Instant::now());
+        // 定时器创建失败时不能留下永远不更新的榜单。
+        if unsafe { SetTimer(self.bar, PANEL_TIMER, delay.as_millis() as u32 + 1, None) } == 0 {
+            self.dismiss();
+        }
+    }
+
+    /// 旧定时器消息可能在关闭后甚至下次打开后抵达，不能提前消费新的采样窗口。
+    fn tick_panel(&mut self) {
+        let Some(panel) = &mut self.panel else { return };
+        if !panel_focused(self.popup) || unsafe { IsWindowVisible(self.popup) } == 0 {
+            self.dismiss();
+            return;
+        }
+        let now = Instant::now();
+        if now >= panel.next_sample {
+            panel.next_sample = now + INTERVAL;
+            panel.sample = panel.sampler.sample();
+            panel.drawn = None;
+            self.paint_panel(render::palette(config::light_taskbar()));
+        }
+        self.arm_panel_timer();
+    }
+
+    /// 先丢弃榜单状态再隐藏窗口，迟到的消息不能重启采样或重复收尾。
     fn dismiss(&mut self) {
-        if self.selected.take().is_some() {
+        if self.panel.take().is_some() {
+            unsafe { KillTimer(self.bar, PANEL_TIMER) };
             show(self.popup, false);
             // 任务栏可能已经自动隐藏，清除选中标记不能让监控条重新出现。
             if unsafe { IsWindowVisible(self.bar) } != 0 {
@@ -199,7 +273,7 @@ impl App {
         }
     }
 
-    /// 手动隐藏时停掉进程采集。图标丢失期间临时保留监控条，避免没有恢复入口。
+    /// 手动隐藏时停掉整机采集。图标丢失期间临时保留监控条，避免没有恢复入口。
     fn tick(&mut self) {
         if !self.tray_registered {
             self.register_tray();
@@ -210,6 +284,16 @@ impl App {
         self.layout();
     }
 
+    /// 字体、工作区等系统设置不完全体现在读数和颜色中，恢复窗口时也强制重绘。
+    fn refresh_layout(&mut self) {
+        self.last_bar = None;
+        if let Some(panel) = &mut self.panel {
+            panel.drawn = None;
+        }
+        self.layout();
+    }
+
+    /// 继续每秒定位和维护置顶，不能因为数字未变就跳过空位更新。
     fn layout(&mut self) {
         if self.press.is_some() || self.menu_open {
             // 拖动或菜单打开时只在原位刷新可见的监控条，不重新定位。
@@ -223,16 +307,18 @@ impl App {
             return;
         }
         if !self.settings.visible && self.tray_registered {
-            self.dismiss();
+            self.last_bar = None;
             show(self.bar, false);
+            self.dismiss();
             return;
         }
         let dpi = dpi_for(self.settings.position);
         self.dpi = dpi;
         let Some((x, y, vertical)) = taskbar::locate(self.settings.position, dpi) else {
+            self.last_bar = None;
             show(self.bar, false);
             // 任务栏自动隐藏不代表榜单失焦，仍按监控条最后的位置刷新榜单。
-            if self.selected.is_some() && panel_focused(self.popup) {
+            if self.panel.is_some() && panel_focused(self.popup) {
                 self.paint_panel(render::palette(config::light_taskbar()));
             } else {
                 self.dismiss();
@@ -246,15 +332,20 @@ impl App {
     /// 每帧只读取一次系统主题，确保监控条和已经打开的榜单同步刷新。
     fn paint(&mut self, point: POINT) {
         let colors = render::palette(config::light_taskbar());
-        let ok = render::bar(
-            self.bar,
+        let frame = BarFrame::new(
             point,
             self.dpi,
             self.vertical,
             colors.bar_style(&self.settings),
             &self.sample,
-            self.selected,
+            self.panel.as_ref().map(|panel| panel.metric),
         );
+        // 只有上次提交成功、仍可见且未被直接移动的同一画面才能复用。
+        let unchanged = self.last_bar.as_ref() == Some(&frame)
+            && unsafe { IsWindowVisible(self.bar) } != 0
+            && frame.matches_rect(rect(self.bar));
+        let ok = unchanged || render::bar(self.bar, &frame);
+        self.last_bar = ok.then_some(frame);
         // 菜单和颜色选择器运行期间只更新分层图像，不把监控条提到它们上方。
         if self.menu_open {
             return;
@@ -269,20 +360,31 @@ impl App {
 
     /// 隐藏监控条不会清空窗口矩形，榜单可沿用同一锚点和当前主题独立重绘。
     fn paint_panel(&mut self, colors: render::Palette) {
-        if let Some(metric) = self.selected {
-            let drawn = render::panel(
+        let Some(panel) = &mut self.panel else { return };
+        let anchor = rect(self.bar);
+        let layout = (
+            [anchor.left, anchor.top, anchor.right, anchor.bottom],
+            self.dpi,
+            colors,
+        );
+        if panel.drawn != Some(layout) {
+            if !render::panel(
                 self.popup,
-                rect(self.bar),
+                anchor,
                 self.dpi,
-                &self.sample,
-                metric,
+                &panel.sample,
+                panel.metric,
                 colors,
-            );
-            show(self.popup, drawn);
-            // 显示失败时清除选择，避免下一次采样自行弹出未获焦的榜单。
-            if !drawn || unsafe { IsWindowVisible(self.popup) } == 0 {
-                self.selected = None;
+            ) {
+                self.dismiss();
+                return;
             }
+            panel.drawn = Some(layout);
+        }
+        show(self.popup, true);
+        // 显示失败的窗口无法获得焦点，不能留到下次定时器自行弹出。
+        if unsafe { IsWindowVisible(self.popup) } == 0 {
+            self.dismiss();
         }
     }
 
@@ -389,9 +491,8 @@ impl App {
     fn end_press(&mut self, released: Option<Metric>, at: Option<POINT>) -> Option<HWND> {
         let press = self.take_press()?;
         if let Some(metric) = press.clicked(released) {
-            self.selected = Some(metric);
-            self.repaint();
-            return self.selected.map(|_| self.popup);
+            self.open_panel(metric);
+            return self.panel.as_ref().map(|_| self.popup);
         }
         // 拖动使用收尾时的真实屏幕位置，跨指标松键或漏收单击不改变选择。
         if press.moved {
@@ -412,7 +513,7 @@ impl App {
         self.settings = settings;
         if restored {
             // 隐藏期间停止采样，恢复后重新建立差分基线。
-            self.sampler = Sampler::new();
+            self.sampler = Sampler::default();
             self.sample = self.sampler.sample();
         }
         self.layout();
@@ -428,7 +529,7 @@ impl App {
                 ..self.settings
             });
         } else {
-            self.layout();
+            self.refresh_layout();
         }
     }
 
@@ -454,6 +555,7 @@ impl App {
     fn dispatch(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         match msg {
             WM_TIMER if wp == TICK => self.tick(),
+            WM_TIMER if wp == PANEL_TIMER => self.tick_panel(),
             WM_TIMER if wp == PRESS_TIMER => self.poll_press(),
             WM_MOUSEMOVE if self.press.is_some() => self.drag_to(message_point(), false),
             WM_LBUTTONDOWN if !self.menu_open => self.start_press(self.hit(lp)),
@@ -462,10 +564,11 @@ impl App {
                 self.restore()
             }
             RESTORE => self.restore(),
-            WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE | WM_THEMECHANGED => self.layout(),
+            WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE | WM_THEMECHANGED
+            | WM_FONTCHANGE => self.refresh_layout(),
             m if m != 0 && m == self.taskbar_created => {
                 self.register_tray();
-                self.layout();
+                self.refresh_layout();
             }
             _ => return None,
         }
@@ -604,13 +707,14 @@ pub fn run() -> Result<(), String> {
             tray: Icon::load(GetSystemMetrics(SM_CXSMICON))?,
             tray_registered: false,
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
-            sampler: Sampler::new(),
+            sampler: Sampler::default(),
             sample: Sample::default(),
-            selected: None,
+            last_bar: None,
+            panel: None,
             press: None,
             menu_open: false,
         };
-        if SetTimer(bar, TICK, 1000, None) == 0 {
+        if SetTimer(bar, TICK, INTERVAL.as_millis() as u32, None) == 0 {
             return Err("无法启动采样定时器".into());
         }
         app.tick();
@@ -632,6 +736,7 @@ pub fn run() -> Result<(), String> {
             DispatchMessageW(&message);
         }
         KillTimer(bar, TICK);
+        KillTimer(bar, PANEL_TIMER);
         KillTimer(bar, PRESS_TIMER);
         shell::remove_icon(bar);
         APP.with(|cell| cell.take());
@@ -645,6 +750,37 @@ pub fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 首次 CPU 只提前一次刷新；来回切换既不重置等待时间，也不打断有效的秒级采样。
+    #[test]
+    fn switching_metrics_preserves_the_pending_cpu_window() {
+        let now = Instant::now();
+        let mut panel = Panel {
+            metric: Metric::Memory,
+            sampler: Sampler::default(),
+            sample: Sample::default(),
+            next_sample: now + INTERVAL,
+            drawn: None,
+        };
+        panel.select(Metric::Memory, now);
+        assert_eq!(panel.next_sample, now + Duration::from_secs(1));
+        panel.select(Metric::Cpu, now);
+        panel.select(Metric::Memory, now + Duration::from_millis(50));
+        panel.select(Metric::Cpu, now + Duration::from_millis(100));
+        assert_eq!(panel.next_sample, now + Duration::from_millis(200));
+
+        panel.sample.cpu_rows.push(crate::model::Row {
+            pid: 1,
+            name: "进程".into(),
+            percent: 10.0,
+            bytes: 0,
+        });
+        panel.next_sample = now + INTERVAL;
+        panel.select(Metric::Memory, now);
+        panel.select(Metric::Cpu, now);
+        assert_eq!(panel.next_sample, now + INTERVAL);
+        assert_eq!(panel.sample.cpu_rows[0].pid, 1);
+    }
 
     /// 原生消息必须对横纵坐标分别做符号扩展。
     #[test]
