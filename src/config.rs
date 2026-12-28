@@ -13,7 +13,7 @@ use windows_sys::{
     },
 };
 
-const KEY: PCWSTR = w!("Software\\TaskbarMonitor");
+const KEY: PCWSTR = w!("Software\\SiPulse");
 const VALUE: PCWSTR = w!("SettingsV2");
 const FOLLOW_SYSTEM: u32 = u32::MAX;
 

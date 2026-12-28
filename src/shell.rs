@@ -72,7 +72,7 @@ pub fn add_icon(hwnd: HWND, icon: HICON) -> bool {
     for (slot, value) in data
         .szTip
         .iter_mut()
-        .zip("任务栏监控 - CPU 与内存".encode_utf16())
+        .zip("SiPulse - CPU 与内存".encode_utf16())
     {
         *slot = value;
     }
@@ -86,7 +86,7 @@ pub fn remove_icon(hwnd: HWND) {
 }
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-const RUN_NAME: PCWSTR = w!("TaskbarMonitor");
+const RUN_NAME: PCWSTR = w!("SiPulse");
 
 /// 原样保留 Windows 路径的宽字符，命令只含带双引号的当前程序路径。
 fn startup_command() -> Result<Vec<u16>, String> {
@@ -387,7 +387,7 @@ mod tests {
     /// 使用独立临时键验证带引号的启动路径、重复开关以及同名值保护，绝不写入真实 Run。
     #[test]
     fn startup_round_trip() {
-        let key: Vec<u16> = format!("Software\\TaskbarMonitor-Test-{}", std::process::id())
+        let key: Vec<u16> = format!("Software\\SiPulse-Test-{}", std::process::id())
             .encode_utf16()
             .chain([0])
             .collect();

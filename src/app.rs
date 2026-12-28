@@ -20,7 +20,7 @@ use windows_sys::{
     },
 };
 
-const CLASS: PCWSTR = w!("TaskbarMonitor.Strip");
+const CLASS: PCWSTR = w!("SiPulse.Strip");
 const RESTORE: u32 = WM_APP + 21;
 const CHECK_PANEL: u32 = WM_APP + 22;
 const TICK: usize = 1;
@@ -38,7 +38,7 @@ pub fn report(message: &str) {
         MessageBoxW(
             null_mut(),
             msg.as_ptr(),
-            w!("任务栏监控"),
+            w!("SiPulse"),
             MB_OK | MB_ICONWARNING,
         )
     };
@@ -539,11 +539,7 @@ fn create_window(panel: bool) -> Result<HWND, String> {
             } else {
                 Some(window_proc)
             },
-            lpszClassName: if panel {
-                w!("TaskbarMonitor.Ranking")
-            } else {
-                CLASS
-            },
+            lpszClassName: if panel { w!("SiPulse.Ranking") } else { CLASS },
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             ..Default::default()
         };
@@ -555,9 +551,9 @@ fn create_window(panel: bool) -> Result<HWND, String> {
             flags | if panel { 0 } else { WS_EX_NOACTIVATE },
             class.lpszClassName,
             if panel {
-                w!("进程占用排行")
+                w!("SiPulse - 进程占用排行")
             } else {
-                w!("任务栏监控")
+                w!("SiPulse")
             },
             WS_POPUP,
             0,
@@ -579,7 +575,7 @@ fn create_window(panel: bool) -> Result<HWND, String> {
 /// 以当前登录会话为界保证单实例。再次启动可以找回已隐藏的监控条。
 pub fn run() -> Result<(), String> {
     unsafe {
-        let mutex = CreateMutexW(null(), 0, w!("Local\\TaskbarMonitor.SingleInstance"));
+        let mutex = CreateMutexW(null(), 0, w!("Local\\SiPulse.SingleInstance"));
         if mutex.is_null() {
             return Err(std::io::Error::last_os_error().to_string());
         }

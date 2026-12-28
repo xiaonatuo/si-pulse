@@ -1,6 +1,6 @@
-# 任务栏监控
+# SiPulse
 
-适用于 Windows 11 24H2 x64。双击 `dist\TaskbarMonitor.exe` 即可运行，不需要安装 Rust。默认显示在主屏任务栏右侧，不启用开机自启。
+适用于 Windows 11 24H2 x64。双击 `dist\SiPulse.exe` 即可运行，不需要安装 Rust。默认显示在主屏任务栏右侧，不启用开机自启。
 
 ## 查看占用
 
@@ -31,7 +31,7 @@ CPU 和内存前十列表始终跟随 Windows 的**系统颜色模式**。即便
 
 CPU 按两次采样间的处理器忙碌时间占整机处理器时间的比例计算，首帧显示 `—`。系统内存取物理内存总量减去可用量。进程内存按私有工作集排名，占比以物理内存总量为分母。系统共享内存、内核内存等不会全部计入进程，进程占比之和与系统总占比会有差异。
 
-位置、显隐和悬浮外观保存在 `HKCU\Software\TaskbarMonitor`。开机自启使用当前用户 `Software\Microsoft\Windows\CurrentVersion\Run` 下的 `TaskbarMonitor` 项。
+位置、显隐和悬浮外观保存在 `HKCU\Software\SiPulse`。开机自启使用当前用户 `Software\Microsoft\Windows\CurrentVersion\Run` 下的 `SiPulse` 值。
 
 ## 从源码构建
 
@@ -42,4 +42,4 @@ cargo test --release --locked -- --test-threads=1
 cargo build --release --locked
 ```
 
-默认构建产物为 `target\release\TaskbarMonitor.exe`，可单独复制运行。
+默认构建产物为 `target\release\SiPulse.exe`，可单独复制运行。
