@@ -214,6 +214,10 @@ impl App {
         if self.press.is_some() || self.menu_open {
             // 拖动或菜单打开时只在原位刷新可见的监控条，不重新定位。
             if unsafe { IsWindowVisible(self.bar) } != 0 {
+                // 菜单打开时只更新任务栏空位快照，避免关闭菜单时因快照过期而跳位。
+                if self.menu_open && matches!(self.settings.position, Position::Taskbar { .. }) {
+                    let _ = taskbar::locate(self.settings.position, self.dpi);
+                }
                 self.repaint();
             }
             return;
