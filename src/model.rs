@@ -1,4 +1,4 @@
-/// 监控条的两块指标，也是排行榜和任务管理器的选择依据。
+/// 单击监控条的指标时，显示对应的进程占用榜单。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Metric {
     Cpu,

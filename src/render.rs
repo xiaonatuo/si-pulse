@@ -245,7 +245,7 @@ impl Canvas {
         Some(image)
     }
 
-    /// 细分隔线和悬停提示使用与文字独立的透明度。
+    /// 细分隔线和选中标记使用与文字独立的透明度。
     fn line(&mut self, bounds: [i32; 4], color: u32, alpha: u32) {
         let [x, y, right, bottom] = bounds.map(|v| px(v, self.dpi));
         for j in y..bottom {
@@ -335,7 +335,7 @@ impl Canvas {
         }
     }
 
-    /// 只更新图像和位置，鼠标悬停或定时刷新时不激活窗口。
+    /// 只更新图像和位置，定时刷新不改变窗口焦点。
     fn present(self, window: HWND, point: POINT) -> bool {
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
@@ -382,7 +382,7 @@ pub fn bar(
     vertical: bool,
     style: BarStyle,
     sample: &Sample,
-    hover: Option<Metric>,
+    selected: Option<Metric>,
 ) -> bool {
     let text = style.text;
     let (width, height) = dimensions(vertical);
@@ -409,7 +409,8 @@ pub fn bar(
             )
         };
         c.text(number, &percent(amount), 0, text, DT_CENTER);
-        if hover == Some(metric) {
+        // 下划线与当前打开的榜单对应，不随鼠标移动切换。
+        if selected == Some(metric) {
             c.line(underline, text, 180);
         }
     }

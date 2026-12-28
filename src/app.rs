@@ -4,13 +4,11 @@ use crate::{
     model::{Metric, Position, Sample, Settings},
     render::{self, Icon},
     shell::{self, Action},
-    taskbar, taskmgr,
+    taskbar,
 };
 use std::{
     cell::RefCell,
-    mem::size_of,
     ptr::{null, null_mut},
-    sync::atomic::{AtomicBool, Ordering},
 };
 use windows_sys::{
     core::{w, PCWSTR},
@@ -18,18 +16,15 @@ use windows_sys::{
         Foundation::*,
         Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST},
         System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
-        UI::{
-            Controls::WM_MOUSELEAVE, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*,
-        },
+        UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
 };
 
 const CLASS: PCWSTR = w!("TaskbarMonitor.Strip");
 const RESTORE: u32 = WM_APP + 21;
+const CHECK_PANEL: u32 = WM_APP + 22;
 const TICK: usize = 1;
-const HOVER: usize = 2;
 const PRESS_TIMER: usize = 3;
-static NAVIGATING: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     // 所有窗口操作都在消息线程内完成，模态菜单重入时不重复借用状态。
@@ -100,7 +95,7 @@ fn dpi_for(position: Position) -> u32 {
     dx.clamp(96, 480)
 }
 
-/// 不激活前台，允许用户一边输入一边查看进程占用。
+/// 显示和刷新本身不激活窗口，只有确认单击后才单独给榜单焦点。
 fn show(hwnd: HWND, visible: bool) {
     unsafe {
         if visible {
@@ -119,17 +114,29 @@ fn show(hwnd: HWND, visible: bool) {
     }
 }
 
-/// 一次只允许一个任务管理器导航操作，避免快速连点时同时出现多个授权窗口。
-fn navigate(metric: Metric) {
-    if NAVIGATING.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    std::thread::spawn(move || {
-        taskmgr::open(metric);
-        NAVIGATING.store(false, Ordering::Release);
-    });
+/// 榜单没有子控件，必须同时是前台窗口和本线程的键盘焦点窗口。
+fn panel_focused(hwnd: HWND) -> bool {
+    unsafe { GetForegroundWindow() == hwnd && GetFocus() == hwnd }
 }
 
+/// 仅在原生单击收尾且已释放应用状态借用后调用，切换指标时不重复激活。
+fn focus_panel(hwnd: HWND) {
+    unsafe {
+        if GetForegroundWindow() != hwnd {
+            SetForegroundWindow(hwnd);
+        }
+        // 系统可能拒绝切换前台，不能再用 SetFocus 强行激活。
+        if GetForegroundWindow() == hwnd && GetFocus() != hwnd {
+            SetFocus(hwnd);
+        }
+        // 未能获焦的窗口收不到失焦通知，交给主循环一并收起。
+        if !panel_focused(hwnd) {
+            PostMessageW(hwnd, CHECK_PANEL, 0, 0);
+        }
+    }
+}
+
+/// 从按下到释放共用一次捕获，拖动越过阈值后不再还原为单击。
 struct Press {
     point: POINT,
     origin: RECT,
@@ -139,6 +146,12 @@ struct Press {
 }
 
 impl Press {
+    /// 只有原生松键命中按下时的同一指标才算单击；轮询兜底不提供命中目标。
+    fn clicked(&self, released: Option<Metric>) -> Option<Metric> {
+        self.target
+            .filter(|&metric| !self.moved && released == Some(metric))
+    }
+
     /// 未拖动时给原生松键消息留一轮时间，避免异步键态先变化而吞掉单击。
     fn release_due(&mut self, down: bool) -> bool {
         if self.waiting_up {
@@ -164,8 +177,7 @@ struct App {
     settings: Settings,
     sampler: Sampler,
     sample: Sample,
-    hover: Option<Metric>,
-    pending: Option<Metric>,
+    selected: Option<Metric>,
     press: Option<Press>,
     menu_open: bool,
 }
@@ -176,11 +188,15 @@ impl App {
         self.tray_registered = shell::add_icon(self.bar, self.tray.0);
     }
 
+    /// 清除选中标记；重复的失焦消息不再隐藏或重绘窗口。
     fn dismiss(&mut self) {
-        unsafe { KillTimer(self.bar, HOVER) };
-        self.pending = None;
-        self.hover = None;
-        show(self.popup, false);
+        if self.selected.take().is_some() {
+            show(self.popup, false);
+            // 任务栏可能已经自动隐藏，清除选中标记不能让监控条重新出现。
+            if unsafe { IsWindowVisible(self.bar) } != 0 {
+                self.repaint();
+            }
+        }
     }
 
     /// 手动隐藏时停掉进程采集。图标丢失期间临时保留监控条，避免没有恢复入口。
@@ -210,8 +226,13 @@ impl App {
         let dpi = dpi_for(self.settings.position);
         self.dpi = dpi;
         let Some((x, y, vertical)) = taskbar::locate(self.settings.position, dpi) else {
-            self.dismiss();
             show(self.bar, false);
+            // 任务栏自动隐藏不代表榜单失焦，仍按监控条最后的位置刷新榜单。
+            if self.selected.is_some() && panel_focused(self.popup) {
+                self.paint_panel(render::palette(config::light_taskbar()));
+            } else {
+                self.dismiss();
+            }
             return;
         };
         self.vertical = vertical;
@@ -219,7 +240,7 @@ impl App {
     }
 
     /// 每帧只读取一次系统主题，确保监控条和已经打开的榜单同步刷新。
-    fn paint(&self, point: POINT) {
+    fn paint(&mut self, point: POINT) {
         let colors = render::palette(config::light_taskbar());
         let ok = render::bar(
             self.bar,
@@ -228,66 +249,41 @@ impl App {
             self.vertical,
             colors.bar_style(&self.settings),
             &self.sample,
-            self.hover,
+            self.selected,
         );
         // 菜单和颜色选择器运行期间只更新分层图像，不把监控条提到它们上方。
         if self.menu_open {
             return;
         }
         show(self.bar, ok);
-        if let Some(metric) = self.hover {
-            let drawn = ok
-                && render::panel(
-                    self.popup,
-                    rect(self.bar),
-                    self.dpi,
-                    &self.sample,
-                    metric,
-                    colors,
-                );
-            show(self.popup, drawn);
+        if ok {
+            self.paint_panel(colors);
+        } else {
+            self.dismiss();
         }
     }
 
-    /// 悬停短暂延时，鼠标掠过时不闪烁；在两个指标之间移动时直接切换。
-    fn mouse_move(&mut self, next: Option<Metric>) {
-        if self.press.is_some() {
-            self.drag_to(message_point());
-            return;
-        }
-        if self.pending == next {
-            return;
-        }
-        let switch = self.hover.is_some();
-        self.pending = next;
-        unsafe {
-            KillTimer(self.bar, HOVER);
-            let mut track = TRACKMOUSEEVENT {
-                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE,
-                hwndTrack: self.bar,
-                dwHoverTime: 0,
-            };
-            TrackMouseEvent(&mut track);
-            if next.is_some() && !switch {
-                SetTimer(self.bar, HOVER, 160, None);
-                return;
+    /// 隐藏监控条不会清空窗口矩形，榜单可沿用同一锚点和当前主题独立重绘。
+    fn paint_panel(&mut self, colors: render::Palette) {
+        if let Some(metric) = self.selected {
+            let drawn = render::panel(
+                self.popup,
+                rect(self.bar),
+                self.dpi,
+                &self.sample,
+                metric,
+                colors,
+            );
+            show(self.popup, drawn);
+            // 显示失败时清除选择，避免下一次采样自行弹出未获焦的榜单。
+            if !drawn || unsafe { IsWindowVisible(self.popup) } == 0 {
+                self.selected = None;
             }
         }
-        self.display_hover();
-    }
-
-    fn display_hover(&mut self) {
-        unsafe { KillTimer(self.bar, HOVER) };
-        self.hover = self.pending;
-        if self.hover.is_none() {
-            show(self.popup, false);
-        }
-        self.repaint();
     }
 
     /// 原地更新监控条，不改变拖动中的位置和方向。
-    fn repaint(&self) {
+    fn repaint(&mut self) {
         let r = rect(self.bar);
         self.paint(POINT {
             x: r.left,
@@ -302,7 +298,6 @@ impl App {
         if unsafe { SetTimer(self.bar, PRESS_TIMER, 16, None) } == 0 {
             return;
         }
-        self.dismiss();
         self.press = Some(Press {
             point,
             origin: rect(self.bar),
@@ -318,7 +313,7 @@ impl App {
         let down = primary_down();
         let at = cursor();
         if let Some(point) = at {
-            self.drag_to(point);
+            self.drag_to(point, false);
         }
         if self
             .press
@@ -330,22 +325,25 @@ impl App {
     }
 
     /// 使用系统的拖动阈值；越过一次后即使鼠标回到原点也不会触发单击。
-    fn drag_to(&mut self, at: POINT) {
+    fn drag_to(&mut self, at: POINT, native_release: bool) {
         let Some(press) = &mut self.press else { return };
-        // 已观察到松键后，等待消息期间的鼠标移动不再计入拖动。
-        if press.waiting_up {
+        // 等待原生松键期间忽略后续移动，但仍须用原生落点判断是否越过阈值。
+        if press.waiting_up && !native_release {
             return;
         }
         let (dx, dy) = (at.x - press.point.x, at.y - press.point.y);
         let r = press.origin;
         unsafe {
-            if !press.moved
-                && dx.abs() < GetSystemMetricsForDpi(SM_CXDRAG, self.dpi)
-                && dy.abs() < GetSystemMetricsForDpi(SM_CYDRAG, self.dpi)
-            {
-                return;
+            // 仅按下时保留原榜单，确认为拖动后再收起。
+            if !press.moved {
+                if dx.abs() < GetSystemMetricsForDpi(SM_CXDRAG, self.dpi)
+                    && dy.abs() < GetSystemMetricsForDpi(SM_CYDRAG, self.dpi)
+                {
+                    return;
+                }
+                press.moved = true;
+                self.dismiss();
             }
-            press.moved = true;
             let (x, y) = taskbar::drag(
                 at,
                 r.left + dx,
@@ -383,18 +381,19 @@ impl App {
         Some(press)
     }
 
-    /// 拖动统一吸附保存；只有原生松键命中按下时的同一指标才导航。
-    fn end_press(&mut self, released: Option<Metric>, at: Option<POINT>) {
-        let Some(press) = self.take_press() else {
-            return;
-        };
+    /// 原生松键与轮询共用拖动收尾，只有有效单击才返回要激活的榜单窗口。
+    fn end_press(&mut self, released: Option<Metric>, at: Option<POINT>) -> Option<HWND> {
+        let press = self.take_press()?;
+        if let Some(metric) = press.clicked(released) {
+            self.selected = Some(metric);
+            self.repaint();
+            return self.selected.map(|_| self.popup);
+        }
+        // 拖动使用收尾时的真实屏幕位置，跨指标松键或漏收单击不改变选择。
         if press.moved {
             self.settle(at);
-        } else if let Some(metric) = press.target {
-            if released == Some(metric) {
-                navigate(metric);
-            }
         }
+        None
     }
 
     /// 拖动按真实落点选择任务栏或悬浮；菜单强制独立悬浮时不传落点。
@@ -441,29 +440,19 @@ impl App {
         }
     }
 
+    /// 按下与松开都按消息中的客户区坐标判断指标。
+    fn hit(&self, lp: LPARAM) -> Option<Metric> {
+        let at = unpack_point(lp as u32);
+        render::hit(at.x, at.y, self.dpi, self.vertical)
+    }
+
     /// 只截获监控条自己的消息。窗口移动和菜单内部产生的同步消息交给系统。
     fn dispatch(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
-        let hit = || {
-            let at = unpack_point(lp as u32);
-            render::hit(at.x, at.y, self.dpi, self.vertical)
-        };
         match msg {
             WM_TIMER if wp == TICK => self.tick(),
             WM_TIMER if wp == PRESS_TIMER => self.poll_press(),
-            WM_TIMER if wp == HOVER && self.pending.is_some() => self.display_hover(),
-            WM_MOUSEMOVE if !self.menu_open => self.mouse_move(hit()),
-            WM_MOUSELEAVE if !self.menu_open && self.press.is_none() => {
-                self.dismiss();
-                self.layout();
-            }
-            WM_LBUTTONDOWN if !self.menu_open => self.start_press(hit()),
-            WM_LBUTTONUP => {
-                // 原生消息优先使用自身的落点，即使处理时鼠标已经离开任务栏。
-                let at = message_point();
-                let released = hit();
-                self.drag_to(at);
-                self.end_press(released, Some(at));
-            }
+            WM_MOUSEMOVE if self.press.is_some() => self.drag_to(message_point(), false),
+            WM_LBUTTONDOWN if !self.menu_open => self.start_press(self.hit(lp)),
             WM_CAPTURECHANGED | WM_CANCELMODE if self.take_press().is_some() => self.layout(),
             shell::TRAY_MESSAGE if !self.menu_open && lp as u32 == WM_LBUTTONDBLCLK => {
                 self.restore()
@@ -493,6 +482,18 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     let handled = APP.with(|cell| {
         let mut state = cell.try_borrow_mut().ok()?;
         let app = state.as_mut()?;
+        if msg == WM_LBUTTONUP {
+            // 先按原生消息落点结束捕获，再释放借用，避免激活榜单时同步重入。
+            let at = message_point();
+            let released = app.hit(lp);
+            app.drag_to(at, true);
+            let popup = app.end_press(released, Some(at));
+            drop(state);
+            if let Some(hwnd) = popup {
+                focus_panel(hwnd);
+            }
+            return Some(0);
+        }
         let open_menu = msg == WM_RBUTTONUP
             || (msg == shell::TRAY_MESSAGE && matches!(lp as u32, WM_RBUTTONUP | WM_CONTEXTMENU));
         if !open_menu {
@@ -514,13 +515,27 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     handled.unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp))
 }
 
-/// 榜单是独立的鼠标穿透窗口，不参与监控条的菜单和拖动处理。
+/// 榜单失焦可能由同步窗口调用触发，只投递消息，不在窗口过程中借用应用状态。
+unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if matches!(msg, WM_KILLFOCUS | WM_CLOSE)
+        || (msg == WM_ACTIVATE && wp & 0xffff == WA_INACTIVE as WPARAM)
+    {
+        PostMessageW(hwnd, CHECK_PANEL, msg as WPARAM, 0);
+        // Alt+F4 只收起榜单，不销毁可复用的窗口或退出监控程序。
+        if msg == WM_CLOSE {
+            return 0;
+        }
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+/// 监控条不激活；榜单独立接收鼠标和键盘焦点，不穿透到下方应用。
 fn create_window(panel: bool) -> Result<HWND, String> {
     unsafe {
         let class = WNDCLASSW {
             hInstance: GetModuleHandleW(null()),
             lpfnWndProc: if panel {
-                Some(DefWindowProcW)
+                Some(panel_proc)
             } else {
                 Some(window_proc)
             },
@@ -535,9 +550,9 @@ fn create_window(panel: bool) -> Result<HWND, String> {
         if RegisterClassW(&class) == 0 {
             return Err(format!("注册窗口失败：{}", std::io::Error::last_os_error()));
         }
-        let flags = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        let flags = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
         let hwnd = CreateWindowExW(
-            flags | if panel { WS_EX_TRANSPARENT } else { 0 },
+            flags | if panel { 0 } else { WS_EX_NOACTIVATE },
             class.lpszClassName,
             if panel {
                 w!("进程占用排行")
@@ -591,8 +606,7 @@ pub fn run() -> Result<(), String> {
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             sampler: Sampler::new(),
             sample: Sample::default(),
-            hover: None,
-            pending: None,
+            selected: None,
             press: None,
             menu_open: false,
         };
@@ -603,6 +617,17 @@ pub fn run() -> Result<(), String> {
         APP.with(|cell| cell.replace(Some(app)));
         let mut message = MSG::default();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+            if message.hwnd == popup && message.message == CHECK_PANEL {
+                // 旧的失焦消息不能关闭已经重新获得焦点的榜单；主动关闭不受此限制。
+                if message.wParam == WM_CLOSE as WPARAM || !panel_focused(popup) {
+                    APP.with(|cell| {
+                        if let Some(app) = cell.borrow_mut().as_mut() {
+                            app.dismiss();
+                        }
+                    });
+                }
+                continue;
+            }
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
@@ -630,7 +655,35 @@ mod tests {
         assert_eq!((at.x, at.y), (3840, 1041));
     }
 
-    /// 仅验证松键时序，不创建窗口或调用导航。
+    /// 同指标原生松键才选中；跨区、漏收松键或拖回原处都不能打开榜单。
+    #[test]
+    fn only_native_click_selects_matching_metric() {
+        for (target, other) in [(Metric::Cpu, Metric::Memory), (Metric::Memory, Metric::Cpu)] {
+            let mut press = Press {
+                point: POINT::default(),
+                origin: RECT::default(),
+                target: Some(target),
+                moved: false,
+                waiting_up: false,
+            };
+            assert_eq!(press.clicked(Some(target)), Some(target));
+            assert_eq!(press.clicked(Some(other)), None);
+            // 轮询先观察到松键时，仍允许随后抵达的原生消息确认单击。
+            assert!(!press.release_due(false));
+            assert_eq!(press.clicked(Some(target)), Some(target));
+            assert_eq!(press.clicked(None), None);
+
+            let drag = Press {
+                moved: true,
+                waiting_up: false,
+                ..press
+            };
+            assert_eq!(drag.clicked(Some(target)), None);
+            assert_eq!(drag.clicked(None), None);
+        }
+    }
+
+    /// 仅验证松键时序，不创建窗口。
     #[test]
     fn release_waits_for_native_click_but_not_drag() {
         let mut click = Press {
