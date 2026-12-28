@@ -61,6 +61,19 @@ fn cursor() -> Option<POINT> {
     (unsafe { GetCursorPos(&mut point) } != 0).then_some(point)
 }
 
+/// 鼠标消息的两个坐标都是有符号的 16 位值，副屏可以在主屏左侧或上方。
+fn unpack_point(packed: u32) -> POINT {
+    POINT {
+        x: packed as i16 as i32,
+        y: (packed >> 16) as i16 as i32,
+    }
+}
+
+/// 取消息产生时的屏幕位置，不用已经移动过的窗口换算客户区坐标。
+fn message_point() -> POINT {
+    unpack_point(unsafe { GetMessagePos() })
+}
+
 /// GetAsyncKeyState 读取物理按键，交换左右键后主键是物理右键。
 fn primary_down() -> bool {
     unsafe {
@@ -73,16 +86,13 @@ fn primary_down() -> bool {
     }
 }
 
-/// 自动布局随主屏缩放，独立显示按位置所在屏幕缩放。
+/// 两种显示模式都使用保存点所在显示器的缩放，掉屏时与布局一起回退到最近屏幕。
 fn dpi_for(position: Position) -> u32 {
     let mut dx = 0;
     let mut dy = 0;
-    let p = match position {
-        Position::Floating { x, y } => POINT { x, y },
-        _ => POINT::default(),
-    };
+    let (x, y) = position.coordinates();
     unsafe {
-        let monitor = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
+        let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
         if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) < 0 {
             dx = GetDpiForSystem();
         }
@@ -242,7 +252,7 @@ impl App {
     /// 悬停短暂延时，鼠标掠过时不闪烁；在两个指标之间移动时直接切换。
     fn mouse_move(&mut self, next: Option<Metric>) {
         if self.press.is_some() {
-            self.drag_to_cursor();
+            self.drag_to(message_point());
             return;
         }
         if self.pending == next {
@@ -287,7 +297,7 @@ impl App {
 
     /// 非前台窗口的鼠标捕获可能收不到窗口外消息，仅在按住期间补查。
     fn start_press(&mut self, target: Option<Metric>) {
-        let Some(point) = cursor() else { return };
+        let point = message_point();
         // 定时器创建失败时不进入可能无法退出的按住状态。
         if unsafe { SetTimer(self.bar, PRESS_TIMER, 16, None) } == 0 {
             return;
@@ -303,26 +313,29 @@ impl App {
         unsafe { SetCapture(self.bar) };
     }
 
-    /// 漏收松键时只结束拖动，不用光标位置推断单击目标。
+    /// 首次观察到拖动松键时，最后一次移动和落点共用同一次取样，不推断单击目标。
     fn poll_press(&mut self) {
-        self.drag_to_cursor();
+        let down = primary_down();
+        let at = cursor();
+        if let Some(point) = at {
+            self.drag_to(point);
+        }
         if self
             .press
             .as_mut()
-            .is_some_and(|press| press.release_due(primary_down()))
+            .is_some_and(|press| press.release_due(down))
         {
-            self.end_press(None);
+            self.end_press(None, at);
         }
     }
 
     /// 使用系统的拖动阈值；越过一次后即使鼠标回到原点也不会触发单击。
-    fn drag_to_cursor(&mut self) {
+    fn drag_to(&mut self, at: POINT) {
         let Some(press) = &mut self.press else { return };
         // 已观察到松键后，等待消息期间的鼠标移动不再计入拖动。
         if press.waiting_up {
             return;
         }
-        let Some(at) = cursor() else { return };
         let (dx, dy) = (at.x - press.point.x, at.y - press.point.y);
         let r = press.origin;
         unsafe {
@@ -333,7 +346,13 @@ impl App {
                 return;
             }
             press.moved = true;
-            let (x, y) = taskbar::drag(r.left + dx, r.top + dy, r.right - r.left, r.bottom - r.top);
+            let (x, y) = taskbar::drag(
+                at,
+                r.left + dx,
+                r.top + dy,
+                r.right - r.left,
+                r.bottom - r.top,
+            );
             // 鼠标停住时，轮询不重复移动或提升窗口。
             let current = rect(self.bar);
             if current.left == x && current.top == y {
@@ -365,13 +384,12 @@ impl App {
     }
 
     /// 拖动统一吸附保存；只有原生松键命中按下时的同一指标才导航。
-    fn end_press(&mut self, released: Option<Metric>) {
-        self.drag_to_cursor();
+    fn end_press(&mut self, released: Option<Metric>, at: Option<POINT>) {
         let Some(press) = self.take_press() else {
             return;
         };
         if press.moved {
-            self.float_here();
+            self.settle(at);
         } else if let Some(metric) = press.target {
             if released == Some(metric) {
                 navigate(metric);
@@ -379,11 +397,10 @@ impl App {
         }
     }
 
-    /// 切换到独立悬浮时，以当前屏幕上的实际位置选择最近的边缘。
-    fn float_here(&mut self) {
-        let r = rect(self.bar);
+    /// 拖动按真实落点选择任务栏或悬浮；菜单强制独立悬浮时不传落点。
+    fn settle(&mut self, released: Option<POINT>) {
         let mut settings = self.settings;
-        settings.position = taskbar::anchor(r);
+        settings.position = taskbar::anchor(rect(self.bar), released);
         self.apply(settings);
     }
 
@@ -419,7 +436,7 @@ impl App {
             Ok(Action::None) => self.layout(),
             Ok(Action::Exit) => unsafe { PostQuitMessage(0) },
             Ok(Action::Apply(settings)) => self.apply(settings),
-            Ok(Action::Float) => self.float_here(),
+            Ok(Action::Float) => self.settle(None),
             Err(error) => report(&error),
         }
     }
@@ -427,12 +444,8 @@ impl App {
     /// 只截获监控条自己的消息。窗口移动和菜单内部产生的同步消息交给系统。
     fn dispatch(&mut self, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         let hit = || {
-            render::hit(
-                lp as i16 as i32,
-                (lp >> 16) as i16 as i32,
-                self.dpi,
-                self.vertical,
-            )
+            let at = unpack_point(lp as u32);
+            render::hit(at.x, at.y, self.dpi, self.vertical)
         };
         match msg {
             WM_TIMER if wp == TICK => self.tick(),
@@ -444,7 +457,13 @@ impl App {
                 self.layout();
             }
             WM_LBUTTONDOWN if !self.menu_open => self.start_press(hit()),
-            WM_LBUTTONUP => self.end_press(hit()),
+            WM_LBUTTONUP => {
+                // 原生消息优先使用自身的落点，即使处理时鼠标已经离开任务栏。
+                let at = message_point();
+                let released = hit();
+                self.drag_to(at);
+                self.end_press(released, Some(at));
+            }
             WM_CAPTURECHANGED | WM_CANCELMODE if self.take_press().is_some() => self.layout(),
             shell::TRAY_MESSAGE if !self.menu_open && lp as u32 == WM_LBUTTONDBLCLK => {
                 self.restore()
@@ -601,6 +620,15 @@ pub fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 原生消息必须对横纵坐标分别做符号扩展。
+    #[test]
+    fn mouse_coordinates_keep_both_signs() {
+        let at = unpack_point(0xfffe_ffff);
+        assert_eq!((at.x, at.y), (-1, -2));
+        let at = unpack_point(0x0411_0f00);
+        assert_eq!((at.x, at.y), (3840, 1041));
+    }
 
     /// 仅验证松键时序，不创建窗口或调用导航。
     #[test]

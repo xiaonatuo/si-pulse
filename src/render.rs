@@ -55,7 +55,7 @@ pub struct BarStyle {
 impl Palette {
     /// 任务栏始终透明，独立悬浮可覆盖底色；最低不透明度保证空白处仍能接收鼠标。
     pub fn bar_style(self, settings: &Settings) -> BarStyle {
-        if !matches!(settings.position, Position::Floating { .. }) {
+        if matches!(settings.position, Position::Taskbar { .. }) {
             return BarStyle {
                 background: 0,
                 opacity: 1,

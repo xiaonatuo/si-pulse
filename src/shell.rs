@@ -3,7 +3,7 @@
 use crate::{
     config,
     model::{Position, Settings},
-    render,
+    render, taskbar,
 };
 use std::{
     env,
@@ -249,13 +249,14 @@ fn build_menu(settings: Settings, startup: bool) -> Result<Popup, String> {
     root.item(VISIBILITY, visibility, false)?;
 
     let position = Popup::new()?;
-    position.item(LEFT, "任务栏左侧", settings.position == Position::Left)?;
-    position.item(RIGHT, "任务栏右侧", settings.position == Position::Right)?;
-    position.item(
-        FLOAT,
-        "独立悬浮",
-        matches!(settings.position, Position::Floating { .. }),
-    )?;
+    // 勾选只看位置类型和偏好侧，不因所在屏幕或临时避让而改变。
+    let side = match settings.position {
+        Position::Taskbar { right, .. } => Some(right),
+        Position::Floating { .. } => None,
+    };
+    position.item(LEFT, "任务栏左侧", side == Some(false))?;
+    position.item(RIGHT, "任务栏右侧", side == Some(true))?;
+    position.item(FLOAT, "独立悬浮", side.is_none())?;
     root.submenu("显示位置", position)?;
 
     let colors = Popup::new()?;
@@ -309,6 +310,20 @@ fn choose_color(hwnd: HWND, rgb: u32) -> Result<Option<u32>, String> {
     }
 }
 
+/// 菜单切换左右时保留当前屏幕；只有副屏未启用任务栏时才改用主屏原点。
+fn menu_taskbar(current: Position, id: usize, has_taskbar: bool) -> Position {
+    let (x, y) = if has_taskbar {
+        current.coordinates()
+    } else {
+        (0, 0)
+    };
+    Position::Taskbar {
+        right: id == RIGHT,
+        x,
+        y,
+    }
+}
+
 /// 两个入口共用此函数。进入原生菜单消息循环前先复制设置，不借用窗口状态。
 pub fn menu(hwnd: HWND, settings: &Settings) -> Result<Action, String> {
     let mut settings = *settings;
@@ -321,8 +336,10 @@ pub fn menu(hwnd: HWND, settings: &Settings) -> Result<Action, String> {
             return Ok(Action::None);
         }
         VISIBILITY => settings.visible = !settings.visible,
-        LEFT => settings.position = Position::Left,
-        RIGHT => settings.position = Position::Right,
+        LEFT | RIGHT => {
+            let current = settings.position;
+            settings.position = menu_taskbar(current, id, taskbar::has_taskbar(current));
+        }
         FLOAT => return Ok(Action::Float),
         FOLLOW_SYSTEM => settings.color = None,
         CUSTOM_COLOR => {
@@ -352,6 +369,20 @@ pub fn menu(hwnd: HWND, settings: &Settings) -> Result<Action, String> {
 mod tests {
     use super::*;
     use windows_sys::Win32::System::Registry::RegDeleteKeyW;
+
+    /// 副屏有任务栏时沿用所在屏，否则回主屏；两种情况均保留菜单选择的左右侧。
+    #[test]
+    fn menu_uses_primary_only_without_secondary_taskbar() {
+        let current = Position::Floating { x: 3840, y: 1040 };
+        for (id, right) in [(LEFT, false), (RIGHT, true)] {
+            for (enabled, x, y) in [(true, 3840, 1040), (false, 0, 0)] {
+                assert_eq!(
+                    menu_taskbar(current, id, enabled),
+                    Position::Taskbar { right, x, y }
+                );
+            }
+        }
+    }
 
     /// 使用独立临时键验证带引号的启动路径、重复开关以及同名值保护，绝不写入真实 Run。
     #[test]

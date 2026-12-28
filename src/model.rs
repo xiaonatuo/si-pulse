@@ -26,9 +26,17 @@ pub struct Sample {
 /// 自动位置是用户偏好，空间不足时的临时避让不能覆盖该设置。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Position {
-    Left,
-    Right,
+    Taskbar { right: bool, x: i32, y: i32 },
     Floating { x: i32, y: i32 },
+}
+
+impl Position {
+    /// 任务栏保存目标屏内的点，独立悬浮保存工作区边缘的吸附点。
+    pub fn coordinates(self) -> (i32, i32) {
+        match self {
+            Self::Taskbar { x, y, .. } | Self::Floating { x, y } => (x, y),
+        }
+    }
 }
 
 /// 颜色为空时跟随系统，手选颜色按 0xRRGGBB 存储；透明度从 0 到 100。
@@ -44,7 +52,11 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             visible: true,
-            position: Position::Right,
+            position: Position::Taskbar {
+                right: true,
+                x: 0,
+                y: 0,
+            },
             color: None,
             transparency: 15,
         }

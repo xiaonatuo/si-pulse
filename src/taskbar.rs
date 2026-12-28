@@ -13,57 +13,172 @@ use windows::Win32::UI::Accessibility as uia;
 use windows_sys::core::w;
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetWindowRect, IsWindowVisible,
+    FindWindowExW, GetClassNameW, GetForegroundWindow, GetWindowRect, IsWindowVisible,
 };
 
 const GAP: i32 = 4;
 const SNAP: u32 = 12;
 type Span = (i32, i32);
 
-/// 任务栏模式跟随主屏；独立模式即使在任务栏隐藏时也使用自己的显示器。
-pub fn locate(position: Position, dpi: u32) -> Option<(i32, i32, bool)> {
-    if let Position::Floating { x, y } = position {
-        return Some(dock(monitor(x, y)?.rcWork, x, y, dpi));
+/// 主显示器左上角始终是虚拟桌面原点，其他屏幕使用屏幕中心作为持久锚点。
+fn primary(bounds: RECT) -> bool {
+    bounds.left == 0 && bounds.top == 0
+}
+
+/// 从左、上边界算起，负坐标屏幕和正坐标屏幕使用同一中点规则。
+fn center(r: RECT) -> POINT {
+    POINT {
+        x: r.left + (r.right - r.left) / 2,
+        y: r.top + (r.bottom - r.top) / 2,
     }
-    let (width, height) = render::size(dpi, false);
-    let screen = monitor(0, 0)?;
-    let hwnd = unsafe { FindWindowW(w!("Shell_TrayWnd"), null()) };
-    let bar = visible_rect(hwnd)?;
-    let work = screen.rcWork;
-    // 自动隐藏时工作区延伸到屏幕底部；不要跟随正在滑出屏幕的任务栏。
-    if bar.top >= screen.rcMonitor.bottom
-        || bar.bottom <= work.top
-        || (bar.bottom > screen.rcMonitor.bottom && screen.rcMonitor.bottom - bar.top < height)
-        || fullscreen(screen.rcMonitor)
+}
+
+/// 只认目标屏幕底部的横向任务栏；自动隐藏后仅剩的边缘不作为落点。
+fn bottom_bar(bounds: RECT, bar: RECT) -> Option<RECT> {
+    let mid = center(bar);
+    if !(bounds.left..bounds.right).contains(&mid.x)
+        || !(bounds.top..bounds.bottom).contains(&mid.y)
+        || bar.top < bounds.top
+        || bar.bottom < bounds.bottom
+        || bar.right - bar.left <= bar.bottom - bar.top
     {
         return None;
     }
+    Some(RECT {
+        left: bar.left.max(bounds.left),
+        right: bar.right.min(bounds.right),
+        top: bar.top,
+        bottom: bounds.bottom,
+    })
+}
 
-    let right = position == Position::Right;
-    let visible_height = bar.bottom.min(screen.rcMonitor.bottom) - bar.top;
+/// 枚举同类任务栏窗口，包含已自动隐藏或暂时被全屏窗口遮挡的任务栏。
+fn bar_windows(is_primary: bool) -> impl Iterator<Item = HWND> {
+    let class = if is_primary {
+        w!("Shell_TrayWnd")
+    } else {
+        w!("Shell_SecondaryTrayWnd")
+    };
+    let mut hwnd = null_mut();
+    std::iter::from_fn(move || {
+        hwnd = unsafe { FindWindowExW(null_mut(), hwnd, class, null()) };
+        (!hwnd.is_null()).then_some(hwnd)
+    })
+}
+
+/// 菜单选屏只看任务栏窗口归属，不因自动隐藏或全屏遮挡而丢失副屏偏好。
+pub fn has_taskbar(position: Position) -> bool {
+    let (x, y) = position.coordinates();
+    let target = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+    let main = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTONEAREST) };
+    // 主屏始终保留；多个副屏共用窗口类名，必须核对是否属于目标屏。
+    target == main
+        || bar_windows(false)
+            .any(|hwnd| unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) == target })
+}
+
+/// 拖放和定位仍只使用目标屏幕上可见的底部任务栏。
+fn find_bar(bounds: RECT) -> Option<(HWND, RECT)> {
+    for hwnd in bar_windows(primary(bounds)) {
+        if let Some(bar) = visible_rect(hwnd).and_then(|r| bottom_bar(bounds, r)) {
+            return Some((hwnd, bar));
+        }
+    }
+    None
+}
+
+/// 同一屏幕的边界、可悬浮区域和可见任务栏，用于定位和松手决策。
+struct Screen {
+    bounds: RECT,
+    work: RECT,
+    bar: Option<(HWND, RECT)>,
+}
+
+impl Screen {
+    /// 全屏应用覆盖任务栏时不进入任务栏；自动隐藏的任务栏展开时也要为它留位。
+    fn at(point: POINT) -> Option<Self> {
+        let info = monitor(point)?;
+        let bounds = info.rcMonitor;
+        let mut work = info.rcWork;
+        let bar = find_bar(bounds).filter(|_| !fullscreen(bounds));
+        if let Some((_, rect)) = bar {
+            work.bottom = work.bottom.min(rect.top);
+        }
+        Some(Self { bounds, work, bar })
+    }
+
+    /// 只有拖动的最终指针位置能切入任务栏；菜单请求没有落点，始终返回独立悬浮。
+    fn anchor(&self, window: RECT, released: Option<POINT>) -> Position {
+        if let (Some(at), Some((_, bar))) = (released, self.bar) {
+            // 右、下边界不属于窗口，整条任务栏的中点归右侧。
+            if (bar.left..bar.right).contains(&at.x) && (bar.top..bar.bottom).contains(&at.y) {
+                let point = if primary(self.bounds) {
+                    POINT::default()
+                } else {
+                    center(self.bounds)
+                };
+                return Position::Taskbar {
+                    right: at.x >= center(bar).x,
+                    x: point.x,
+                    y: point.y,
+                };
+            }
+        }
+        // 等距时底边优先横排，上方角落仍优先吸附左右侧竖排。
+        let work = self.work;
+        let p = center(window);
+        let edges = [
+            (work.bottom - window.bottom, p.x, work.bottom - 1),
+            (window.left - work.left, work.left, p.y),
+            (work.right - window.right, work.right - 1, p.y),
+            (window.top - work.top, p.x, work.top),
+        ];
+        let (_, x, y) = edges.into_iter().min_by_key(|e| e.0).unwrap();
+        Position::Floating { x, y }
+    }
+}
+
+/// 定位和避让只使用保存点所在的屏幕，显示器断开时使用最近的可用屏幕。
+pub fn locate(position: Position, dpi: u32) -> Option<(i32, i32, bool)> {
+    let (x, y) = position.coordinates();
+    let screen = Screen::at(POINT { x, y })?;
+    let Position::Taskbar { right, .. } = position else {
+        return Some(dock(screen.work, x, y, dpi));
+    };
+    let (width, height) = render::size(dpi, false);
+    let (hwnd, bar) = screen.bar?;
+    let visible_height = bar.bottom - bar.top;
     if height <= visible_height {
-        if let Some(layout) = Layout::read(hwnd, bar) {
+        if let Some(layout) = Layout::read(hwnd, bar, primary(screen.bounds)) {
             if let Some(x) = READER.with_borrow_mut(|r| r.find_space(layout, width, right)) {
                 return Some((x, bar.top + (visible_height - height) / 2, false));
             }
         }
     }
-    // 两侧放不下，或当前布局还未确认时，宁可贴在上方也不覆盖按钮。
+    Some(above(screen.work, width, height, right))
+}
+
+/// 两侧放不下或布局尚未确认时，贴在目标屏任务栏上方，不覆盖按钮。
+fn above(work: RECT, width: i32, height: i32, right: bool) -> (i32, i32, bool) {
     let max_x = (work.right - width).max(work.left);
     let x = if right { max_x - GAP } else { work.left + GAP };
-    let y = (bar.top.min(work.bottom) - height).max(work.top);
-    Some((x.clamp(work.left, max_x), y, false))
+    let y = (work.bottom - height).max(work.top);
+    (x.clamp(work.left, max_x), y, false)
+}
+
+/// 跨屏时按指针所在屏幕限制窗口，避免窗口中心尚未跨界导致拖不进相邻屏。
+pub fn drag(at: POINT, x: i32, y: i32, width: i32, height: i32) -> (i32, i32) {
+    let Some(screen) = monitor(at) else {
+        return (x, y);
+    };
+    clamp_drag(screen.rcWork, x, y, width, height)
 }
 
 /// 拖动时允许停在工作区内部，只有接近边缘才吸附。
-pub fn drag(x: i32, y: i32, width: i32, height: i32) -> (i32, i32) {
-    let Some(screen) = monitor(x + width / 2, y + height / 2) else {
-        return (x, y);
-    };
-    let work = screen.rcWork;
+fn clamp_drag(work: RECT, x: i32, y: i32, width: i32, height: i32) -> (i32, i32) {
     let axis = |value: i32, min: i32, end: i32, size: i32| {
         let max = end.saturating_sub(size).max(min);
         let value = value.clamp(min, max);
@@ -80,21 +195,16 @@ pub fn drag(x: i32, y: i32, width: i32, height: i32) -> (i32, i32) {
     )
 }
 
-/// 保存边缘上的吸附点，不存窗口左上角，避免宽高互换后跳到相邻屏幕。
-pub fn anchor(r: RECT) -> Position {
-    let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
-    let Some(screen) = monitor(x, y) else {
-        return Position::Floating { x, y };
+/// 落点使用未经窗口钳制的屏幕坐标，强制独立悬浮时才用窗口中心选屏。
+pub fn anchor(r: RECT, released: Option<POINT>) -> Position {
+    let point = released.unwrap_or_else(|| center(r));
+    let Some(screen) = Screen::at(point) else {
+        return Position::Floating {
+            x: point.x,
+            y: point.y,
+        };
     };
-    let work = screen.rcWork;
-    let edges = [
-        (r.left - work.left, work.left, y),
-        (work.right - r.right, work.right - 1, y),
-        (r.top - work.top, x, work.top),
-        (work.bottom - r.bottom, x, work.bottom - 1),
-    ];
-    let (_, x, y) = edges.into_iter().min_by_key(|e| e.0).unwrap();
-    Position::Floating { x, y }
+    screen.anchor(r, released)
 }
 
 /// 工作区不含任务栏。左右两侧竖向排列，上下两侧横向排列。
@@ -123,13 +233,13 @@ fn dock(work: RECT, x: i32, y: i32, dpi: u32) -> (i32, i32, bool) {
 }
 
 /// 每次取最新工作区，以便响应任务栏、显示器和分辨率变化。
-fn monitor(x: i32, y: i32) -> Option<MONITORINFO> {
+fn monitor(point: POINT) -> Option<MONITORINFO> {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
     unsafe {
-        let handle = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let handle = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
         (GetMonitorInfoW(handle, &mut info) != 0).then_some(info)
     }
 }
@@ -147,7 +257,7 @@ fn visible_rect(hwnd: HWND) -> Option<RECT> {
     }
 }
 
-/// 前台应用覆盖整个主屏时让出位置，排除同样铺满屏幕的桌面。
+/// 前台应用覆盖目标屏时让出位置，排除同样铺满屏幕的桌面。
 fn fullscreen(screen: RECT) -> bool {
     let hwnd = unsafe { GetForegroundWindow() };
     let Some(rect) = visible_rect(hwnd) else {
@@ -174,23 +284,37 @@ struct Layout {
     hwnd: usize,
     x: Span,
     y: Span,
-    tray: Span,
+    tray: Option<Span>,
     tasks: Option<Span>,
 }
 
 impl Layout {
     /// 用句柄和几何位置区分任务栏重建、托盘伸缩和任务按钮增减。
-    fn read(hwnd: HWND, bar: RECT) -> Option<Self> {
+    fn read(hwnd: HWND, bar: RECT, primary: bool) -> Option<Self> {
         let child = |parent, class| unsafe { FindWindowExW(parent, null_mut(), class, null()) };
-        let tray = visible_rect(child(hwnd, w!("TrayNotifyWnd")))?;
-        let rebar = child(hwnd, w!("ReBarWindow32"));
-        let parent = if rebar.is_null() { hwnd } else { rebar };
-        let tasks = visible_rect(child(parent, w!("MSTaskSwWClass")));
+        // 主屏以原生通知区为界，副屏没有该窗口时由辅助功能树确认时钟。
+        let (tray, tasks) = if primary {
+            let tray = visible_rect(child(hwnd, w!("TrayNotifyWnd")))?;
+            let rebar = child(hwnd, w!("ReBarWindow32"));
+            let parent = if rebar.is_null() { hwnd } else { rebar };
+            (
+                Some((tray.left, tray.right)),
+                visible_rect(child(parent, w!("MSTaskSwWClass"))),
+            )
+        } else {
+            let worker = child(hwnd, w!("WorkerW"));
+            let tasks = if worker.is_null() {
+                None
+            } else {
+                visible_rect(child(worker, w!("MSTaskListWClass")))
+            };
+            (None, tasks)
+        };
         Some(Self {
             hwnd: hwnd as usize,
             x: (bar.left, bar.right),
             y: (bar.top, bar.bottom),
-            tray: (tray.left, tray.right),
+            tray,
             tasks: tasks.map(|r| (r.left, r.right)),
         })
     }
@@ -291,8 +415,9 @@ impl Reader {
 
 /// 一次批量读取任务栏自身的辅助功能树，不读取其他应用，也不逐个跨进程查属性。
 fn read_gaps(client: &uia::IUIAutomation2, layout: Layout) -> windows::core::Result<Vec<Span>> {
-    let mut occupied = vec![layout.tray];
+    let mut occupied: Vec<_> = layout.tray.into_iter().collect();
     let mut has_button = false;
+    let mut has_tray = layout.tray.is_some();
     unsafe {
         let hwnd = windows::Win32::Foundation::HWND(layout.hwnd as HWND);
         let root = client.ElementFromHandle(hwnd)?;
@@ -301,6 +426,10 @@ fn read_gaps(client: &uia::IUIAutomation2, layout: Layout) -> windows::core::Res
         cache.AddProperty(uia::UIA_BoundingRectanglePropertyId)?;
         cache.AddProperty(uia::UIA_ControlTypePropertyId)?;
         cache.AddProperty(uia::UIA_IsOffscreenPropertyId)?;
+        // 仅副屏需要根据控件类名识别没有独立窗口的时钟。
+        if layout.tray.is_none() {
+            cache.AddProperty(uia::UIA_ClassNamePropertyId)?;
+        }
         let controls = root.FindAllBuildCache(
             uia::TreeScope_Descendants,
             &client.ControlViewCondition()?,
@@ -327,35 +456,193 @@ fn read_gaps(client: &uia::IUIAutomation2, layout: Layout) -> windows::core::Res
             if left >= right || rect.bottom <= layout.y.0 || rect.top >= layout.y.1 {
                 continue;
             }
-            if matches!(
+            let button = matches!(
                 kind,
                 uia::UIA_ButtonControlTypeId | uia::UIA_ListItemControlTypeId
-            ) && (right <= layout.tray.0 || left >= layout.tray.1)
-            {
-                has_button = true;
+            );
+            if let Some((start, end)) = layout.tray {
+                has_button |= button && (right <= start || left >= end);
+            } else {
+                // 副屏的时钟也是按钮，不能仅凭它认定已经取得任务列表。
+                let class = element.CachedClassName()?.to_string();
+                has_tray |= class == "SystemTray.OmniButton";
+                has_button |= button && !class.starts_with("SystemTray.");
             }
             occupied.push((left, right));
         }
     }
-    // 只取得托盘或空树时不能认定整条任务栏都是空闲的。
-    if !has_button {
+    // 托盘、时钟或任务按钮缺失时，不把未经确认的区域当成空位。
+    if !has_button || !has_tray {
         return Ok(Vec::new());
     }
+    Ok(free_spans(layout.x, occupied))
+}
+
+/// 合并重叠的控件区间，在任务栏边缘、按钮和时钟旁都保留间隔。
+fn free_spans(bounds: Span, mut occupied: Vec<Span>) -> Vec<Span> {
     occupied.sort_unstable();
-    let mut start = layout.x.0 + GAP;
+    let mut start = bounds.0 + GAP;
     let mut gaps = Vec::new();
-    for (left, right) in occupied.into_iter().chain([(layout.x.1, layout.x.1)]) {
+    for (left, right) in occupied.into_iter().chain([(bounds.1, bounds.1)]) {
         if start < left - GAP {
             gaps.push((start, left - GAP));
         }
         start = start.max(right + GAP);
     }
-    Ok(gaps)
+    gaps
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 构造具有底部任务栏的屏幕，不依赖测试机的显示器数量或缩放。
+    fn screen(left: i32, top: i32, right: i32, bottom: i32, bar_top: i32) -> Screen {
+        let bounds = RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let bar = RECT {
+            top: bar_top,
+            ..bounds
+        };
+        Screen {
+            bounds,
+            work: RECT {
+                bottom: bar_top,
+                ..bounds
+            },
+            bar: Some((null_mut(), bottom_bar(bounds, bar).unwrap())),
+        }
+    }
+
+    /// 窗口已经被限制在工作区内时，只有松手的真实指针坐标决定是否进栏和左右侧。
+    #[test]
+    fn release_uses_visible_bar_and_full_width_midpoint() {
+        for (screen, mid, x, y) in [
+            (screen(0, 0, 1920, 1080, 1032), 960, 0, 0),
+            (screen(1920, -1071, 5760, 1089, 1041), 3840, 3840, 9),
+        ] {
+            let bar = screen.bar.unwrap().1;
+            let (left, top) = clamp_drag(screen.work, mid - 70, bar.top - 8, 140, 36);
+            assert_eq!(top, bar.top - 36);
+            let window = RECT {
+                left,
+                top,
+                right: left + 140,
+                bottom: top + 36,
+            };
+            let release = |x, y| screen.anchor(window, Some(POINT { x, y }));
+            let floating = Position::Floating {
+                x: mid,
+                y: bar.top - 1,
+            };
+            let side = |right| Position::Taskbar { right, x, y };
+            assert_eq!(release(mid - 1, bar.top - 1), floating);
+            assert_eq!(release(mid - 1, bar.top), side(false));
+            assert_eq!(release(mid, bar.top), side(true));
+            assert_eq!(release(bar.left, bar.bottom - 1), side(false));
+            assert_eq!(release(bar.right - 1, bar.bottom - 1), side(true));
+            assert_eq!(release(bar.right, bar.top), floating);
+            assert_eq!(release(mid, bar.bottom), floating);
+            // 移入后再离开或显式选择悬浮，都横排贴在任务栏上方。
+            assert_eq!(release(mid, bar.top - 1), floating);
+            assert_eq!(screen.anchor(window, None), floating);
+            assert_eq!(dock(screen.work, mid, bar.top - 1, 96), (left, top, false));
+        }
+    }
+
+    /// 四角到相邻两边等距时，只有底边优先于左右侧。
+    #[test]
+    fn only_bottom_wins_corner_ties() {
+        let screen = screen(0, 0, 1920, 1080, 1032);
+        let corner = |left, top| {
+            let r = RECT {
+                left,
+                top,
+                right: left + 140,
+                bottom: top + 36,
+            };
+            screen.anchor(r, Some(center(r)))
+        };
+        for (left, x) in [(0, 0), (1780, 1919)] {
+            assert_eq!(corner(left, 0), Position::Floating { x, y: 18 });
+            assert_eq!(
+                corner(left, 996),
+                Position::Floating {
+                    x: left + 70,
+                    y: 1031
+                }
+            );
+        }
+    }
+
+    /// 从竖排拖至底边仍可切入任务栏，侧边停靠和强制悬浮不能误进栏。
+    #[test]
+    fn vertical_drag_is_not_a_taskbar_hit_test() {
+        let screen = screen(0, 0, 1920, 1080, 1032);
+        let mut r = RECT {
+            left: 0,
+            top: 400,
+            right: 48,
+            bottom: 504,
+        };
+        assert_eq!(
+            screen.anchor(r, Some(POINT { x: 2, y: 430 })),
+            Position::Floating { x: 0, y: 452 }
+        );
+        r.top = 928;
+        r.bottom = 1032;
+        assert_eq!(
+            screen.anchor(r, Some(POINT { x: 2, y: 1031 })),
+            Position::Floating { x: 24, y: 1031 }
+        );
+        assert_eq!(
+            screen.anchor(r, Some(POINT { x: 2, y: 1032 })),
+            Position::Taskbar {
+                right: false,
+                x: 0,
+                y: 0
+            }
+        );
+        assert_eq!(
+            screen.anchor(r, None),
+            Position::Floating { x: 24, y: 1031 }
+        );
+    }
+
+    /// 相邻屏、顶部、侧边和自动隐藏后的任务栏均不是当前屏的可见底部任务栏。
+    #[test]
+    fn only_visible_bottom_bar_on_target_screen_qualifies() {
+        let target = screen(1920, -1071, 5760, 1089, 1041);
+        let bar = target.bar.unwrap().1;
+        for other in [
+            RECT {
+                left: -1920,
+                right: 0,
+                ..bar
+            },
+            RECT {
+                top: -1071,
+                bottom: -1023,
+                ..bar
+            },
+            RECT {
+                top: -1071,
+                right: 1968,
+                ..bar
+            },
+            RECT {
+                top: 1087,
+                bottom: 1135,
+                ..bar
+            },
+        ] {
+            assert!(bottom_bar(target.bounds, other).is_none());
+        }
+    }
 
     #[test]
     fn drag_then_dock_on_nearest_edge() {
@@ -385,7 +672,7 @@ mod tests {
                 hwnd: 0,
                 x: (0, 1920),
                 y: (1032, 1080),
-                tray: (1600, 1920),
+                tray: Some((1600, 1920)),
                 tasks: Some((872, 1004)),
             },
             at: Instant::now(),
@@ -397,5 +684,29 @@ mod tests {
         assert_eq!(snapshot.choose(216, true), Some(4));
         snapshot.gaps[0] = (4, 204);
         assert_eq!(snapshot.choose(216, true), None);
+    }
+
+    /// 副屏没有原生通知区，空位需绕开按钮和时钟，换侧与上移均不得跳到主屏。
+    #[test]
+    fn secondary_clock_and_buttons_reserve_space() {
+        let target = screen(1920, -1071, 5760, 1089, 1041);
+        let layout = Layout {
+            hwnd: 0,
+            x: (1920, 5760),
+            y: (1041, 1089),
+            tray: None,
+            tasks: Some((3686, 3995)),
+        };
+        let snapshot = Snapshot {
+            layout,
+            at: Instant::now(),
+            gaps: free_spans(layout.x, vec![(5683, 5752), (3686, 3995)]),
+        };
+        assert_eq!(snapshot.choose(140, false), Some(1924));
+        assert_eq!(snapshot.choose(140, true), Some(5539));
+        assert_eq!(snapshot.choose(1700, true), Some(1924));
+        assert_eq!(snapshot.choose(1800, true), None);
+        assert_eq!(above(target.work, 140, 36, true), (5616, 1005, false));
+        assert_eq!(above(target.work, 140, 36, false), (1924, 1005, false));
     }
 }

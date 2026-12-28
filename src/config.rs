@@ -60,7 +60,7 @@ pub fn load() -> Settings {
     decode(record)
 }
 
-/// 跟随系统的标记不占用任何有效颜色。
+/// 两种位置均保留坐标的符号位；跟随系统的标记不占用任何有效颜色。
 fn decode([visible, mode, x, y, color, transparency]: Record) -> Settings {
     // 损坏的记录整条作废，避免越界透明度或非 RGB 颜色进入绘制代码。
     if visible > 1 || transparency > 100 || (color > 0xffffff && color != FOLLOW_SYSTEM) {
@@ -68,8 +68,11 @@ fn decode([visible, mode, x, y, color, transparency]: Record) -> Settings {
     }
     let (x, y) = (x as i32, y as i32);
     let position = match mode {
-        0 => Position::Left,
-        1 => Position::Right,
+        0 | 1 => Position::Taskbar {
+            right: mode == 1,
+            x,
+            y,
+        },
         2 => Position::Floating { x, y },
         _ => return Settings::default(),
     };
@@ -81,12 +84,12 @@ fn decode([visible, mode, x, y, color, transparency]: Record) -> Settings {
     }
 }
 
-/// 保存用户选择的位置，不记录自动避让时的临时坐标。
+/// 保存用户选择的位置和显示器，不记录自动避让时的临时坐标。
 fn encode(settings: &Settings) -> Record {
-    let (mode, x, y) = match settings.position {
-        Position::Left => (0, 0, 0),
-        Position::Right => (1, 0, 0),
-        Position::Floating { x, y } => (2, x, y),
+    let (x, y) = settings.position.coordinates();
+    let mode = match settings.position {
+        Position::Taskbar { right, .. } => u32::from(right),
+        Position::Floating { .. } => 2,
     };
     [
         u32::from(settings.visible),
@@ -128,10 +131,33 @@ mod tests {
         let defaults = Settings::default();
         assert_eq!(encode(&defaults), [1, 1, 0, 0, u32::MAX, 15]);
         assert_eq!(decode(encode(&defaults)), defaults);
-        for (position, color, transparency) in [
-            (Position::Left, Some(0xffffff), 0),
-            (Position::Right, None, 85),
-            (Position::Floating { x: -100, y: -9 }, Some(0x123456), 100),
+        for (mode, position, color, transparency) in [
+            (
+                0,
+                Position::Taskbar {
+                    right: false,
+                    x: 3840,
+                    y: -9,
+                },
+                Some(0xffffff),
+                0,
+            ),
+            (
+                1,
+                Position::Taskbar {
+                    right: true,
+                    x: 3840,
+                    y: -9,
+                },
+                None,
+                85,
+            ),
+            (
+                2,
+                Position::Floating { x: -100, y: -9 },
+                Some(0x123456),
+                100,
+            ),
         ] {
             let settings = Settings {
                 visible: false,
@@ -140,7 +166,18 @@ mod tests {
                 transparency,
             };
             let record = encode(&settings);
-            assert_eq!(record[4], color.unwrap_or(u32::MAX));
+            let (x, y) = position.coordinates();
+            assert_eq!(
+                record,
+                [
+                    0,
+                    mode,
+                    x as u32,
+                    y as u32,
+                    color.unwrap_or(u32::MAX),
+                    u32::from(transparency)
+                ]
+            );
             assert_eq!(decode(record), settings);
         }
     }
