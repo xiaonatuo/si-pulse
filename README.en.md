@@ -14,19 +14,13 @@ SiPulse shows CPU and physical memory usage on the Windows taskbar, updated ever
 
 ## Features
 
-- **Small and simple:** Built with Rust and the native Win32 API. Run a single `SiPulse.exe` with no installation or setup.
-- **Process lists:** See process names, IDs (PIDs), and usage percentages. The memory list ranks processes by private working set and shows the size. Click the other metric to switch lists. The list closes when it loses focus.
+- **Single executable:** Built with Rust and the native Win32 API. The x64 release is about 420 KiB and needs no installation or setup.
+- **Resource use:** In a 30-second offscreen test on the same PC, sampling and drawing the monitor used about 83% fewer CPU cycles than in the [previous version](https://github.com/xiaonatuo/si-pulse/commit/f0814c02297d8f4bc39ad1def0c1208fe9138f8a). The average working set fell from 11.53 to 10.33 MiB. The test excluded taskbar placement and the notification area.
+- **On-demand sampling:** SiPulse reads process data only while a list is open and releases the cache when it closes. It skips redraws when the display is unchanged.
+- **Process lists:** See names, process IDs (PIDs), and usage percentages. The memory list immediately shows each process’s private working set, largest first. The first CPU ranking takes about 0.2 seconds to sample. Click the other metric to switch lists. The list closes when it loses focus.
 - **Multiple monitors:** Drop the monitor on a taskbar to choose a display and a preferred side. If that side is full, SiPulse tries the other side, then moves just above the taskbar.
 - **Floating mode:** Drop the monitor outside the taskbar to snap it to the nearest edge of the work area. It stacks vertically on the sides and runs horizontally along the top or bottom.
 - **Light and dark themes:** The taskbar background is transparent. The floating monitor and process lists follow the system theme by default. You can customize the floating background color and transparency.
-
-## Size and resource usage
-
-| x64 release size | Average CPU usage | Average working set | Average private bytes |
-|---:|---:|---:|---:|
-| 415 KiB | 0.11% | 30.78 MiB | 8.42 MiB |
-
-Measured for 30 seconds on a PC with 8 logical processors, with only the taskbar monitor visible. CPU usage is a percentage of total system capacity. Results vary with hardware and system load.
 
 ## Usage
 
