@@ -1,7 +1,4 @@
-use crate::{
-    config,
-    model::{Metric, Position, Sample, Settings},
-};
+use crate::model::{Metric, Position, Sample, Settings};
 use std::{mem::size_of, ptr::null_mut};
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT, SIZE},
@@ -15,10 +12,67 @@ const CELL: i32 = 70;
 const LINE: i32 = 36;
 const SIDE_WIDTH: i32 = 48;
 const SIDE_ROW: i32 = 52;
-const BLUE: u32 = 0x66caff;
-const MINT: u32 = 0x61f3cd;
-const WHITE: u32 = 0xf5faff;
-const MUTED: u32 = 0xa4b9d0;
+
+/// 榜单直接使用系统配色，不继承悬浮监控条的手选颜色和透明度。
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub background: u32,
+    text: u32,
+    muted: u32,
+    cpu: u32,
+    memory: u32,
+}
+
+/// 浅色底用深色强调文字，深色底用明亮的蓝色和绿色。
+pub fn palette(light: bool) -> Palette {
+    if light {
+        Palette {
+            background: 0xf5f5f5,
+            text: 0x131313,
+            muted: 0x515151,
+            cpu: 0x005aa6,
+            memory: 0x006b47,
+        }
+    } else {
+        Palette {
+            background: 0x202020,
+            text: 0xffffff,
+            muted: 0xbfbfbf,
+            cpu: 0x66caff,
+            memory: 0x61f3cd,
+        }
+    }
+}
+
+/// 背景透明度仅作用于底色，图标和数值始终共享同一个前景色。
+#[derive(Debug, PartialEq, Eq)]
+pub struct BarStyle {
+    background: u32,
+    opacity: u32,
+    text: u32,
+}
+
+impl Palette {
+    /// 任务栏始终透明，独立悬浮可覆盖底色；最低不透明度保证空白处仍能接收鼠标。
+    pub fn bar_style(self, settings: &Settings) -> BarStyle {
+        if !matches!(settings.position, Position::Floating { .. }) {
+            return BarStyle {
+                background: 0,
+                opacity: 1,
+                text: self.text,
+            };
+        }
+        let background = settings.color.unwrap_or(self.background);
+        // 手选时只看实际底色的亮度，不随系统外观变化。
+        let brightness =
+            (background >> 16) * 299 + ((background >> 8) & 255) * 587 + (background & 255) * 114;
+        BarStyle {
+            background,
+            opacity: (255 * (100 - u32::from(settings.transparency)) / 100).max(1),
+            text: palette(brightness > 155000).text,
+        }
+    }
+}
 
 pub fn px(n: i32, dpi: u32) -> i32 {
     (n * dpi as i32 + 48) / 96
@@ -320,30 +374,19 @@ fn percent(value: Option<f64>) -> String {
     value.map_or_else(|| "—".into(), |p| format!("{p:.0}%"))
 }
 
-/// 任务栏模式完全忽略悬浮颜色偏好；分层窗口保留最低可命中的 alpha，空白处仍可右键及拖动。
+/// 监控条使用当前帧已经确定的背景和前景，绘制时不再读取系统设置。
 pub fn bar(
     hwnd: HWND,
     at: POINT,
     dpi: u32,
     vertical: bool,
-    settings: &Settings,
+    style: BarStyle,
     sample: &Sample,
     hover: Option<Metric>,
 ) -> bool {
-    let (bg, opacity, light) = if matches!(settings.position, Position::Floating { .. }) {
-        let bg = settings.color;
-        let light = ((bg >> 16) * 299 + ((bg >> 8) & 255) * 587 + (bg & 255) * 114) > 155000;
-        (
-            bg,
-            (255 * (100 - u32::from(settings.transparency)) / 100).max(1),
-            light,
-        )
-    } else {
-        (0, 1, config::light_taskbar())
-    };
-    let text = if light { 0x131313 } else { 0xffffff };
+    let text = style.text;
     let (width, height) = dimensions(vertical);
-    let Some(mut c) = Canvas::new(width, height, dpi, bg, opacity) else {
+    let Some(mut c) = Canvas::new(width, height, dpi, style.background, style.opacity) else {
         return false;
     };
     for (index, amount, metric) in [
@@ -418,38 +461,50 @@ fn panel_origin(anchor: RECT, size: SIZE, margin: i32) -> POINT {
 }
 
 /// 悬浮榜单按进程分别列出，同名进程可以通过 PID 区分。
-pub fn panel(hwnd: HWND, anchor: RECT, dpi: u32, sample: &Sample, metric: Metric) -> bool {
+pub fn panel(
+    hwnd: HWND,
+    anchor: RECT,
+    dpi: u32,
+    sample: &Sample,
+    metric: Metric,
+    colors: Palette,
+) -> bool {
     let (title, total, rows, accent) = match metric {
-        Metric::Cpu => ("CPU 占用前 10", sample.cpu, &sample.cpu_rows, BLUE),
-        Metric::Memory => ("内存占用前 10", sample.memory, &sample.memory_rows, MINT),
+        Metric::Cpu => ("CPU 占用前 10", sample.cpu, &sample.cpu_rows, colors.cpu),
+        Metric::Memory => (
+            "内存占用前 10",
+            sample.memory,
+            &sample.memory_rows,
+            colors.memory,
+        ),
     };
     let height = 86 + rows.len().max(1) as i32 * 28;
-    let Some(mut c) = Canvas::new(364, height, dpi, 0x0e1d32, 252) else {
+    let Some(mut c) = Canvas::new(364, height, dpi, colors.background, 252) else {
         return false;
     };
-    c.text([16, 6, 257, 45], title, 16, WHITE, DT_LEFT);
+    c.text([16, 6, 257, 45], title, 16, colors.text, DT_LEFT);
     c.text([260, 6, 347, 45], &percent(total), 20, accent, DT_RIGHT);
-    c.text([16, 45, 162, 70], "进程", 12, MUTED, DT_LEFT);
+    c.text([16, 45, 162, 70], "进程", 12, colors.muted, DT_LEFT);
     let memory = metric == Metric::Memory;
     let pid_right = if memory { 208 } else { 262 };
     c.text(
         [pid_right - 55, 45, pid_right, 70],
         "PID",
         12,
-        MUTED,
+        colors.muted,
         DT_RIGHT,
     );
     if memory {
-        c.text([211, 45, 288, 70], "内存", 12, MUTED, DT_RIGHT);
+        c.text([211, 45, 288, 70], "内存", 12, colors.muted, DT_RIGHT);
     }
-    c.text([289, 45, 347, 70], "占比", 12, MUTED, DT_RIGHT);
-    c.line([16, 70, 347, 71], MUTED, 62);
+    c.text([289, 45, 347, 70], "占比", 12, colors.muted, DT_RIGHT);
+    c.line([16, 70, 347, 71], colors.muted, 62);
     if rows.is_empty() {
         c.text(
             [16, 75, 347, 103],
             "等待有效的进程采样…",
             13,
-            MUTED,
+            colors.muted,
             DT_LEFT,
         );
     }
@@ -459,14 +514,14 @@ pub fn panel(hwnd: HWND, anchor: RECT, dpi: u32, sample: &Sample, metric: Metric
             [16, y, pid_right - 58, y + 28],
             &row.name,
             13,
-            WHITE,
+            colors.text,
             DT_LEFT,
         );
         c.text(
             [pid_right - 55, y, pid_right, y + 28],
             &row.pid.to_string(),
             12,
-            MUTED,
+            colors.muted,
             DT_RIGHT,
         );
         if memory {
@@ -476,7 +531,7 @@ pub fn panel(hwnd: HWND, anchor: RECT, dpi: u32, sample: &Sample, metric: Metric
             } else {
                 format!("{mb:.0} MB")
             };
-            c.text([210, y, 288, y + 28], &size, 12, WHITE, DT_RIGHT);
+            c.text([210, y, 288, y + 28], &size, 12, colors.text, DT_RIGHT);
         }
         let ratio = format!("{:.1}%", row.percent);
         c.text([290, y, 347, y + 28], &ratio, 13, accent, DT_RIGHT);
@@ -488,6 +543,52 @@ pub fn panel(hwnd: HWND, anchor: RECT, dpi: u32, sample: &Sample, metric: Metric
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 浅深两套配色均使用中性底色，正文、辅助文字和两种强调色与底色明暗相反。
+    #[test]
+    fn colors_follow_system_unless_floating_is_overridden() {
+        let mut settings = Settings {
+            position: Position::Floating { x: 0, y: 0 },
+            ..Settings::default()
+        };
+        for light in [true, false] {
+            let colors = palette(light);
+            let bar = colors.bar_style(&settings);
+            assert_eq!(bar.background, colors.background);
+            assert_eq!(bar.text, colors.text);
+            assert_eq!(bar.opacity, 216);
+            assert_eq!(colors.background > 0x808080, light);
+            for ink in [colors.text, colors.muted, colors.cpu, colors.memory] {
+                assert_eq!(ink < colors.background, light);
+            }
+            assert_ne!(colors.cpu, colors.memory);
+        }
+        for rgb in [0, 0xffffff, 0x10243e] {
+            settings.color = Some(rgb);
+            let bar = palette(true).bar_style(&settings);
+            assert_eq!(bar, palette(false).bar_style(&settings));
+            assert_eq!(bar.background, rgb);
+            assert_eq!(bar.text, palette(rgb == 0xffffff).text);
+        }
+    }
+
+    /// 任务栏忽略手选色和透明度；全透明悬浮仍保留可命中的底色。
+    #[test]
+    fn taskbar_stays_transparent_and_floating_stays_hit_testable() {
+        let mut settings = Settings {
+            color: Some(0xffffff),
+            transparency: 0,
+            ..Settings::default()
+        };
+        for colors in [palette(true), palette(false)] {
+            let bar = colors.bar_style(&settings);
+            assert_eq!((bar.background, bar.opacity, bar.text), (0, 1, colors.text));
+        }
+        settings.position = Position::Floating { x: 0, y: 0 };
+        assert_eq!(palette(false).bar_style(&settings).opacity, 255);
+        settings.transparency = 100;
+        assert_eq!(palette(false).bar_style(&settings).opacity, 1);
+    }
 
     #[test]
     fn separates_metrics_at_each_scale() {

@@ -31,12 +31,12 @@ pub enum Position {
     Floating { x: i32, y: i32 },
 }
 
-/// 颜色按 0xRRGGBB 存储，透明度从 0（不透明）到 100（全透明）。
+/// 颜色为空时跟随系统，手选颜色按 0xRRGGBB 存储；透明度从 0 到 100。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub visible: bool,
     pub position: Position,
-    pub color: u32,
+    pub color: Option<u32>,
     pub transparency: u8,
 }
 
@@ -45,7 +45,7 @@ impl Default for Settings {
         Self {
             visible: true,
             position: Position::Right,
-            color: 0x10243e,
+            color: None,
             transparency: 15,
         }
     }

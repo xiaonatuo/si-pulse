@@ -14,7 +14,8 @@ use windows_sys::{
 };
 
 const KEY: PCWSTR = w!("Software\\TaskbarMonitor");
-const VALUE: PCWSTR = w!("SettingsV1");
+const VALUE: PCWSTR = w!("SettingsV2");
+const FOLLOW_SYSTEM: u32 = u32::MAX;
 
 /// 一次读写显隐、位置类型、横纵坐标、颜色和透明度，不依赖 Rust 结构体布局。
 type Record = [u32; 6];
@@ -52,49 +53,54 @@ pub fn load() -> Settings {
             &mut size,
         )
     };
-    let [visible, mode, x, y, color, transparency] = record;
-    // 拒绝截断或越界的记录，避免把无效透明度交给绘制代码。
-    if status != ERROR_SUCCESS
-        || size != size_of::<Record>() as u32
-        || visible > 1
-        || color > 0xffffff
-        || transparency > 100
-    {
+    // 即使截断部分碰巧为零，也不能将其当成有效设置。
+    if status != ERROR_SUCCESS || size != size_of::<Record>() as u32 {
         return Settings::default();
     }
-    // 独立悬浮保留坐标的符号位，支持位于主屏左侧或上方的显示器。
+    decode(record)
+}
+
+/// 跟随系统的标记不占用任何有效颜色。
+fn decode([visible, mode, x, y, color, transparency]: Record) -> Settings {
+    // 损坏的记录整条作废，避免越界透明度或非 RGB 颜色进入绘制代码。
+    if visible > 1 || transparency > 100 || (color > 0xffffff && color != FOLLOW_SYSTEM) {
+        return Settings::default();
+    }
+    let (x, y) = (x as i32, y as i32);
     let position = match mode {
         0 => Position::Left,
         1 => Position::Right,
-        2 => Position::Floating {
-            x: x as i32,
-            y: y as i32,
-        },
+        2 => Position::Floating { x, y },
         _ => return Settings::default(),
     };
     Settings {
         visible: visible != 0,
         position,
-        color,
+        color: (color != FOLLOW_SYSTEM).then_some(color),
         transparency: transparency as u8,
     }
 }
 
 /// 保存用户选择的位置，不记录自动避让时的临时坐标。
-pub fn save(settings: &Settings) -> Result<(), String> {
+fn encode(settings: &Settings) -> Record {
     let (mode, x, y) = match settings.position {
         Position::Left => (0, 0, 0),
         Position::Right => (1, 0, 0),
         Position::Floating { x, y } => (2, x, y),
     };
-    let record: Record = [
+    [
         u32::from(settings.visible),
         mode,
         x as u32,
         y as u32,
-        settings.color,
+        settings.color.unwrap_or(FOLLOW_SYSTEM),
         u32::from(settings.transparency),
-    ];
+    ]
+}
+
+/// 始终将完整设置写入同一个二进制值。
+pub fn save(settings: &Settings) -> Result<(), String> {
+    let record = encode(settings);
     let status = unsafe {
         RegSetKeyValueW(
             HKEY_CURRENT_USER,
@@ -110,4 +116,42 @@ pub fn save(settings: &Settings) -> Result<(), String> {
         return Err(format!("无法保存显示设置（错误 {status}）"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 显式验证字段次序、白色与跟随系统的区别，以及跨屏坐标的符号位。
+    #[test]
+    fn v2_round_trip() {
+        let defaults = Settings::default();
+        assert_eq!(encode(&defaults), [1, 1, 0, 0, u32::MAX, 15]);
+        assert_eq!(decode(encode(&defaults)), defaults);
+        for (position, color, transparency) in [
+            (Position::Left, Some(0xffffff), 0),
+            (Position::Right, None, 85),
+            (Position::Floating { x: -100, y: -9 }, Some(0x123456), 100),
+        ] {
+            let settings = Settings {
+                visible: false,
+                position,
+                color,
+                transparency,
+            };
+            let record = encode(&settings);
+            assert_eq!(record[4], color.unwrap_or(u32::MAX));
+            assert_eq!(decode(record), settings);
+        }
+    }
+
+    /// 任一字段越界都不能保留损坏记录中的隐藏状态。
+    #[test]
+    fn rejects_invalid_v2_fields() {
+        for (index, value) in [(0, 2), (1, 3), (4, 0x1000000), (5, 101)] {
+            let mut record = [0; 6];
+            record[index] = value;
+            assert_eq!(decode(record), Settings::default());
+        }
+    }
 }

@@ -208,13 +208,15 @@ impl App {
         self.paint(POINT { x, y });
     }
 
+    /// 每帧只读取一次系统主题，确保监控条和已经打开的榜单同步刷新。
     fn paint(&self, point: POINT) {
+        let colors = render::palette(config::light_taskbar());
         let ok = render::bar(
             self.bar,
             point,
             self.dpi,
             self.vertical,
-            &self.settings,
+            colors.bar_style(&self.settings),
             &self.sample,
             self.hover,
         );
@@ -224,8 +226,15 @@ impl App {
         }
         show(self.bar, ok);
         if let Some(metric) = self.hover {
-            let drawn =
-                ok && render::panel(self.popup, rect(self.bar), self.dpi, &self.sample, metric);
+            let drawn = ok
+                && render::panel(
+                    self.popup,
+                    rect(self.bar),
+                    self.dpi,
+                    &self.sample,
+                    metric,
+                    colors,
+                );
             show(self.popup, drawn);
         }
     }
@@ -441,7 +450,7 @@ impl App {
                 self.restore()
             }
             RESTORE => self.restore(),
-            WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => self.layout(),
+            WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE | WM_THEMECHANGED => self.layout(),
             m if m != 0 && m == self.taskbar_created => {
                 self.register_tray();
                 self.layout();

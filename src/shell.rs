@@ -1,6 +1,10 @@
 //! 通知区图标、监控条共用的原生菜单，以及当前用户的开机自启。
 
-use crate::model::{Position, Settings};
+use crate::{
+    config,
+    model::{Position, Settings},
+    render,
+};
 use std::{
     env,
     mem::{forget, size_of, size_of_val},
@@ -222,6 +226,7 @@ const RIGHT: usize = 4;
 const FLOAT: usize = 5;
 const CUSTOM_COLOR: usize = 6;
 const EXIT: usize = 7;
+const FOLLOW_SYSTEM: usize = 8;
 const COLOR_BASE: usize = 10;
 const TRANSPARENCY_BASE: usize = 20;
 const COLORS: [(&str, u32); 4] = [
@@ -254,10 +259,13 @@ fn build_menu(settings: Settings, startup: bool) -> Result<Popup, String> {
     root.submenu("显示位置", position)?;
 
     let colors = Popup::new()?;
+    colors.item(FOLLOW_SYSTEM, "跟随系统", settings.color.is_none())?;
     for (i, &(name, rgb)) in COLORS.iter().enumerate() {
-        colors.item(COLOR_BASE + i, name, rgb == settings.color)?;
+        colors.item(COLOR_BASE + i, name, Some(rgb) == settings.color)?;
     }
-    let custom = !COLORS.iter().any(|&(_, rgb)| rgb == settings.color);
+    let custom = settings
+        .color
+        .is_some_and(|color| !COLORS.iter().any(|&(_, rgb)| rgb == color));
     colors.item(CUSTOM_COLOR, "自定义颜色…", custom)?;
     root.submenu("悬浮背景颜色", colors)?;
 
@@ -316,13 +324,20 @@ pub fn menu(hwnd: HWND, settings: &Settings) -> Result<Action, String> {
         LEFT => settings.position = Position::Left,
         RIGHT => settings.position = Position::Right,
         FLOAT => return Ok(Action::Float),
-        CUSTOM_COLOR => match choose_color(hwnd, settings.color)? {
-            Some(rgb) => settings.color = rgb,
-            None => return Ok(Action::None),
-        },
+        FOLLOW_SYSTEM => settings.color = None,
+        CUSTOM_COLOR => {
+            let initial = settings
+                .color
+                .unwrap_or_else(|| render::palette(config::light_taskbar()).background);
+            // 取消不能把跟随系统变成当前主题的固定颜色。
+            let Some(rgb) = choose_color(hwnd, initial)? else {
+                return Ok(Action::None);
+            };
+            settings.color = Some(rgb);
+        }
         EXIT => return Ok(Action::Exit),
         id if (COLOR_BASE..COLOR_BASE + COLORS.len()).contains(&id) => {
-            settings.color = COLORS[id - COLOR_BASE].1;
+            settings.color = Some(COLORS[id - COLOR_BASE].1);
         }
         id if (TRANSPARENCY_BASE..TRANSPARENCY_BASE + LEVELS.len()).contains(&id) => {
             settings.transparency = LEVELS[id - TRANSPARENCY_BASE];
