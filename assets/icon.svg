@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 64 64">
+  <title>Taskbar Monitor · 双峰</title>
+  <defs>
+    <linearGradient id="tile" x1=".1" y1="0" x2=".78" y2="1">
+      <stop stop-color="#204876"/>
+      <stop offset=".52" stop-color="#112a4c"/>
+      <stop offset="1" stop-color="#09182e"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2=".6" y2="1">
+      <stop stop-color="#77cfff" stop-opacity=".85"/>
+      <stop offset="1" stop-color="#3983b9" stop-opacity=".48"/>
+    </linearGradient>
+    <linearGradient id="signal" x1="8" y1="38" x2="54" y2="26" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#56a5ff"/>
+      <stop offset=".49" stop-color="#49dcff"/>
+      <stop offset="1" stop-color="#61ffd2"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="62" height="62" rx="15" fill="url(#tile)" stroke="url(#rim)" stroke-width="2"/>
+  <path d="M10 40h5l8-22 9 27 9-31 7 20h6" fill="none" stroke="url(#signal)" stroke-width="6.5"
+        stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M43 47h11" fill="none" stroke="#dcfbff" stroke-width="5" stroke-linecap="round"/>
+</svg>
