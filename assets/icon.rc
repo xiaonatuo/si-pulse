@@ -1,1 +1,24 @@
 1 ICON "assets/icon.ico"
+
+1 VERSIONINFO
+FILEVERSION SIPULSE_VERSION
+PRODUCTVERSION SIPULSE_VERSION
+FILEOS 0x00040004L
+FILETYPE 0x00000001L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "SiPulse"
+            VALUE "FileVersion", SIPULSE_VERSION_TEXT
+            VALUE "OriginalFilename", "SiPulse.exe"
+            VALUE "ProductName", "SiPulse"
+            VALUE "ProductVersion", SIPULSE_VERSION_TEXT
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

@@ -14,14 +14,14 @@ SiPulse shows CPU and physical memory usage on the Windows taskbar, updated ever
 
 ## Features
 
-- **Lightweight:** A single 444 KiB executable, no installation required.
+- **Lightweight:** A single 444.5 KiB executable, no installation required.
 - **Low resource use:** SiPulse averaged 0.03% CPU and a 2.1 MiB private working set in a 30-second taskbar test.
 - **Multi-monitor support:** Automatically avoids icons and the notification area on primary and secondary taskbars.
 - **Light and dark themes:** The monitor and process lists follow the Windows theme by default.
 
 ## Usage
 
-Double-click `SiPulse.exe`. By default, the monitor appears on the right side of the primary taskbar. Right-click it or its notification area icon to change the position, appearance, or startup settings. Hiding the monitor pauses sampling. Double-click the notification area icon to bring it back.
+[Download SiPulse.exe](https://github.com/xiaonatuo/si-pulse/releases/latest/download/SiPulse.exe) and double-click it to run. By default, the monitor appears on the right side of the primary taskbar. Right-click it or its notification area icon to change the position, appearance, or startup settings. Hiding the monitor pauses sampling. Double-click the notification area icon to bring it back.
 
 On the taskbar, the monitor follows the pointer horizontally as you drag it. When released, it slides into an open space or moves above the taskbar if there’s no room. Drag it off the taskbar to float it, then release it to snap to the nearest edge of the work area.
 
