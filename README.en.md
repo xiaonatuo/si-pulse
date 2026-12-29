@@ -29,6 +29,10 @@ The interface is in Chinese. SiPulse saves display preferences to `%USERPROFILE%
 
 Launch at sign-in (`开机自启`) uses a separate Windows startup entry for the current user and is off by default. Turn it off before moving or deleting the executable. After a move, you can re-enable it from the new location.
 
+> **Why do SiPulse and Task Manager sometimes show different CPU usage percentages?**
+>
+> SiPulse shows average CPU usage between consecutive samples. Even if both apps refresh once a second, they may sample at different times. When CPU load changes rapidly, the two readings can differ noticeably.
+
 ## Build from source
 
 On Windows, install stable Rust (MSVC x64), the Visual Studio C++ Build Tools, and the Windows SDK. Run these commands in PowerShell from the project root:
