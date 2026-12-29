@@ -14,8 +14,8 @@ SiPulse shows CPU and physical memory usage on the Windows taskbar, updated ever
 
 ## Features
 
-- **Lightweight:** A single 442.5 KiB executable, no installation required.
-- **Low resource use:** SiPulse averaged 0.05% CPU and a 2.4 MiB private working set in a 30-second taskbar test.
+- **Lightweight:** A single 444 KiB executable, no installation required.
+- **Low resource use:** SiPulse averaged 0.03% CPU and a 2.1 MiB private working set in a 30-second taskbar test.
 - **Multi-monitor support:** Automatically avoids icons and the notification area on primary and secondary taskbars.
 - **Light and dark themes:** The monitor and process lists follow the Windows theme by default.
 
