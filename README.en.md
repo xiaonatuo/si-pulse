@@ -15,7 +15,7 @@ SiPulse shows CPU and physical memory usage on the Windows taskbar, updated ever
 ## Features
 
 - **Single executable:** Built with Rust and the native Win32 API. The x64 release is about 420 KiB and needs no installation or setup.
-- **Resource use:** In a 30-second offscreen test on the same PC, sampling and drawing the monitor used about 83% fewer CPU cycles than in the [previous version](https://github.com/xiaonatuo/si-pulse/commit/f0814c02297d8f4bc39ad1def0c1208fe9138f8a). The average working set fell from 11.53 to 10.33 MiB. The test excluded taskbar placement and the notification area.
+- **Taskbar resource use:** Before opening the process lists and menus, SiPulse averaged 0.02% of total CPU capacity and a 20.32 MiB working set. After using and closing them, it averaged 0.03% and 30.27 MiB. Both measurements ran for 30 seconds on the same PC with 8 logical processors, with only the taskbar monitor visible.
 - **On-demand sampling:** SiPulse reads process data only while a list is open and releases the cache when it closes. It skips redraws when the display is unchanged.
 - **Process lists:** See names, process IDs (PIDs), and usage percentages. The memory list immediately shows each process’s private working set, largest first. The first CPU ranking takes about 0.2 seconds to sample. Click the other metric to switch lists. The list closes when it loses focus.
 - **Multiple monitors:** Drop the monitor on a taskbar to choose a display and a preferred side. If that side is full, SiPulse tries the other side, then moves just above the taskbar.
