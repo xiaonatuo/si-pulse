@@ -110,22 +110,29 @@ impl Screen {
         Some(Self { bounds, work, bar })
     }
 
-    /// 只有拖动的最终指针位置能切入任务栏；菜单请求没有落点，始终返回独立悬浮。
+    /// 预览和松手都按真实指针命中可见任务栏，右、下边界不属于窗口。
+    fn hit_bar(&self, at: POINT) -> Option<(RECT, Position)> {
+        let (_, bar) = self.bar?;
+        if !(bar.left..bar.right).contains(&at.x) || !(bar.top..bar.bottom).contains(&at.y) {
+            return None;
+        }
+        let point = if primary(self.bounds) {
+            POINT::default()
+        } else {
+            center(self.bounds)
+        };
+        let position = Position::Taskbar {
+            right: at.x >= center(bar).x,
+            x: point.x,
+            y: point.y,
+        };
+        Some((bar, position))
+    }
+
+    /// 菜单请求没有落点，始终返回独立悬浮；拖动则以松手时的命中结果为准。
     fn anchor(&self, window: RECT, released: Option<POINT>) -> Position {
-        if let (Some(at), Some((_, bar))) = (released, self.bar) {
-            // 右、下边界不属于窗口，整条任务栏的中点归右侧。
-            if (bar.left..bar.right).contains(&at.x) && (bar.top..bar.bottom).contains(&at.y) {
-                let point = if primary(self.bounds) {
-                    POINT::default()
-                } else {
-                    center(self.bounds)
-                };
-                return Position::Taskbar {
-                    right: at.x >= center(bar).x,
-                    x: point.x,
-                    y: point.y,
-                };
-            }
+        if let Some((_, position)) = released.and_then(|at| self.hit_bar(at)) {
+            return position;
         }
         // 等距时底边优先横排，上方角落仍优先吸附左右侧竖排。
         let work = self.work;
@@ -169,12 +176,38 @@ fn above(work: RECT, width: i32, height: i32, right: bool) -> (i32, i32, bool) {
     (x.clamp(work.left, max_x), y, false)
 }
 
-/// 跨屏时按指针所在屏幕限制窗口，避免窗口中心尚未跨界导致拖不进相邻屏。
-pub fn drag(at: POINT, x: i32, y: i32, width: i32, height: i32) -> (i32, i32) {
-    let Some(screen) = monitor(at) else {
-        return (x, y);
-    };
-    clamp_drag(screen.rcWork, x, y, width, height)
+/// 起拖时的抓取点和窗口不随预览改变，跨屏或切换方向不会累积偏移。
+#[derive(Default)]
+pub struct DragOrigin {
+    pub point: POINT,
+    pub window: RECT,
+    pub vertical: bool,
+}
+
+impl DragOrigin {
+    /// 只查询指针所在屏的原生窗口，不在移动路径上查找任务栏空位。
+    pub fn preview(&self, at: POINT, dpi: u32) -> (POINT, bool, Position) {
+        self.preview_on(Screen::at(at).as_ref(), at, dpi)
+    }
+
+    /// 按新尺寸换算原抓取点；临时位置只用于显示和预热，松手时另行决定停靠边。
+    fn preview_on(&self, screen: Option<&Screen>, at: POINT, dpi: u32) -> (POINT, bool, Position) {
+        let hit = screen.and_then(|s| s.hit_bar(at));
+        let vertical = self.vertical && hit.is_none();
+        let (width, height) = render::size(dpi, vertical);
+        let r = self.window;
+        let x = at.x - (self.point.x - r.left) * width / (r.right - r.left).max(1);
+        // 入栏后只跟随横坐标，不受任务按钮或空位左右侧的影响。
+        if let Some((bar, position)) = hit {
+            let x = x.clamp(bar.left, (bar.right - width).max(bar.left));
+            let y = bar.top + (bar.bottom - bar.top - height) / 2;
+            return (POINT { x, y }, false, position);
+        }
+        // 离栏立即恢复原方向和工作区吸附；读屏失败时仍按原抓取点跟随。
+        let y = at.y - (self.point.y - r.top) * height / (r.bottom - r.top).max(1);
+        let (x, y) = screen.map_or((x, y), |s| clamp_drag(s.work, x, y, width, height));
+        (POINT { x, y }, vertical, Position::Floating { x, y })
+    }
 }
 
 /// 拖动时允许停在工作区内部，只有接近边缘才吸附。
@@ -352,7 +385,7 @@ impl Snapshot {
 }
 
 thread_local! {
-    /// 独立模式不会启动采集；退出界面线程时关闭通道，让后台线程释放 COM。
+    /// 只有任务栏定位或预热才请求采集；退出界面线程时关闭通道，让后台线程释放 COM。
     static READER: RefCell<Reader> = RefCell::new(Reader::new());
 }
 
@@ -552,6 +585,67 @@ mod tests {
             assert_eq!(screen.anchor(window, None), floating);
             assert_eq!(dock(screen.work, mid, bar.top - 1, 96), (left, top, false));
         }
+    }
+
+    /// 按住跨过任务栏上沿就切换样式，栏内只跟随横坐标，移出后仍按原抓取点拖动。
+    #[test]
+    fn preview_tracks_the_pointer_before_release() {
+        let screen = screen(0, 0, 1920, 1080, 1032);
+        let origin = DragOrigin {
+            point: POINT { x: 624, y: 416 },
+            window: RECT {
+                left: 600,
+                top: 400,
+                right: 740,
+                bottom: 436,
+            },
+            vertical: false,
+        };
+        let preview = |x, y| {
+            let (p, vertical, position) = origin.preview_on(Some(&screen), POINT { x, y }, 96);
+            assert!(!vertical);
+            (p.x, p.y, position)
+        };
+        let side = |right| Position::Taskbar { right, x: 0, y: 0 };
+        let floating = |x, y| (x, y, Position::Floating { x, y });
+        assert_eq!(preview(959, 1032), (935, 1038, side(false)));
+        assert_eq!(preview(960, 1079), (936, 1038, side(true)));
+        assert_eq!(preview(800, 1031), floating(776, 996));
+        assert_eq!(preview(0, 1032), (0, 1038, side(false)));
+        assert_eq!(preview(1919, 1040), (1780, 1038, side(true)));
+        assert_eq!(preview(624, 416), floating(600, 400));
+    }
+
+    /// 跨屏时按新尺寸换算抓取点，竖排进栏转横排，离栏后恢复；无任务栏时保持悬浮。
+    #[test]
+    fn vertical_preview_scales_across_displays_and_restores() {
+        let mut other = screen(-2560, -360, 0, 1080, 1008);
+        let origin = DragOrigin {
+            point: POINT { x: 24, y: 352 },
+            window: RECT {
+                left: 0,
+                top: 300,
+                right: 48,
+                bottom: 404,
+            },
+            vertical: true,
+        };
+        let at = POINT { x: -1280, y: 1008 };
+        let (p, vertical, target) = origin.preview_on(Some(&other), at, 144);
+        assert_eq!((p.x, p.y, vertical), (-1385, 1017, false));
+        assert_eq!(
+            target,
+            Position::Taskbar {
+                right: true,
+                x: -1280,
+                y: 360
+            }
+        );
+        let (p, vertical, _) = origin.preview_on(Some(&other), POINT { x: -800, y: 600 }, 144);
+        assert_eq!((p.x, p.y, vertical), (-836, 522, true));
+        other.bar = None;
+        let (_, vertical, target) = origin.preview_on(Some(&other), at, 144);
+        assert!(vertical && matches!(target, Position::Floating { .. }));
     }
 
     /// 四角到相邻两边等距时，只有底边优先于左右侧。

@@ -91,11 +91,16 @@ fn primary_down() -> bool {
 
 /// 两种显示模式都使用保存点所在显示器的缩放，掉屏时与布局一起回退到最近屏幕。
 fn dpi_for(position: Position) -> u32 {
+    let (x, y) = position.coordinates();
+    dpi_at(POINT { x, y })
+}
+
+/// 拖动时按指针选屏，不能用尚未跨屏的窗口矩形判断缩放。
+fn dpi_at(point: POINT) -> u32 {
     let mut dx = 0;
     let mut dy = 0;
-    let (x, y) = position.coordinates();
     unsafe {
-        let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
         if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) < 0 {
             dx = GetDpiForSystem();
         }
@@ -146,10 +151,10 @@ fn focus_panel(hwnd: HWND) {
 
 /// 从按下到释放共用一次捕获，拖动越过阈值后不再还原为单击。
 struct Press {
-    point: POINT,
-    origin: RECT,
+    origin: taskbar::DragOrigin,
     target: Option<Metric>,
-    moved: bool,
+    // 越过系统阈值后才有预览；回到起点也不再判为单击。
+    preview: Option<Position>,
     waiting_up: bool,
 }
 
@@ -157,7 +162,7 @@ impl Press {
     /// 只有原生松键命中按下时的同一指标才算单击；轮询兜底不提供命中目标。
     fn clicked(&self, released: Option<Metric>) -> Option<Metric> {
         self.target
-            .filter(|&metric| !self.moved && released == Some(metric))
+            .filter(|&metric| self.preview.is_none() && released == Some(metric))
     }
 
     /// 未拖动时给原生松键消息留一轮时间，避免异步键态先变化而吞掉单击。
@@ -169,7 +174,7 @@ impl Press {
             return false;
         }
         self.waiting_up = true;
-        self.moved
+        self.preview.is_some()
     }
 }
 
@@ -265,15 +270,20 @@ impl App {
         self.arm_panel_timer();
     }
 
-    /// 先丢弃榜单状态再隐藏窗口，迟到的消息不能重启采样或重复收尾。
+    /// 先丢弃榜单状态再隐藏窗口，拖动时可在新位置一并清除选中标记。
+    fn hide_panel(&mut self) -> bool {
+        if self.panel.take().is_none() {
+            return false;
+        }
+        unsafe { KillTimer(self.bar, PANEL_TIMER) };
+        show(self.popup, false);
+        true
+    }
+
+    /// 任务栏可能已经自动隐藏，清除选中标记不能让监控条重新出现。
     fn dismiss(&mut self) {
-        if self.panel.take().is_some() {
-            unsafe { KillTimer(self.bar, PANEL_TIMER) };
-            show(self.popup, false);
-            // 任务栏可能已经自动隐藏，清除选中标记不能让监控条重新出现。
-            if unsafe { IsWindowVisible(self.bar) } != 0 {
-                self.repaint();
-            }
+        if self.hide_panel() && unsafe { IsWindowVisible(self.bar) } != 0 {
+            self.repaint();
         }
     }
 
@@ -294,7 +304,26 @@ impl App {
         if let Some(panel) = &mut self.panel {
             panel.drawn = None;
         }
+        // 屏幕或缩放变化时即使鼠标未动，也按新工作区和指针位置重算预览。
+        if self
+            .press
+            .as_ref()
+            .is_some_and(|press| press.preview.is_some())
+        {
+            if let Some(at) = cursor() {
+                self.drag_to(at, false);
+                return;
+            }
+        }
         self.layout();
+    }
+
+    /// 拖动预览只覆盖本次显示的位置偏好，取消捕获后自动恢复原设置。
+    fn display_position(&self) -> Position {
+        self.press
+            .as_ref()
+            .and_then(|press| press.preview)
+            .unwrap_or(self.settings.position)
     }
 
     /// 继续每秒定位和维护置顶，不能因为数字未变就跳过空位更新。
@@ -302,9 +331,10 @@ impl App {
         if self.press.is_some() || self.menu_open {
             // 拖动或菜单打开时只在原位刷新可见的监控条，不重新定位。
             if unsafe { IsWindowVisible(self.bar) } != 0 {
-                // 菜单打开时只更新任务栏空位快照，避免关闭菜单时因快照过期而跳位。
-                if self.menu_open && matches!(self.settings.position, Position::Taskbar { .. }) {
-                    let _ = taskbar::locate(self.settings.position, self.dpi);
+                // 长按或菜单打开期间按原有秒级节奏更新目标任务栏快照，不采用避让位置。
+                let position = self.display_position();
+                if matches!(position, Position::Taskbar { .. }) {
+                    let _ = taskbar::locate(position, self.dpi);
                 }
                 self.repaint();
             }
@@ -336,11 +366,15 @@ impl App {
     /// 每帧只读取一次系统主题，确保监控条和已经打开的榜单同步刷新。
     fn paint(&mut self, point: POINT) {
         let colors = render::palette(config::light_taskbar());
+        let settings = Settings {
+            position: self.display_position(),
+            ..self.settings
+        };
         let frame = BarFrame::new(
             point,
             self.dpi,
             self.vertical,
-            colors.bar_style(&self.settings),
+            colors.bar_style(&settings),
             &self.sample,
             self.panel.as_ref().map(|panel| panel.metric),
         );
@@ -409,10 +443,13 @@ impl App {
             return;
         }
         self.press = Some(Press {
-            point,
-            origin: rect(self.bar),
+            origin: taskbar::DragOrigin {
+                point,
+                window: rect(self.bar),
+                vertical: self.vertical,
+            },
             target,
-            moved: false,
+            preview: None,
             waiting_up: false,
         });
         unsafe { SetCapture(self.bar) };
@@ -441,36 +478,50 @@ impl App {
         if press.waiting_up && !native_release {
             return;
         }
-        let (dx, dy) = (at.x - press.point.x, at.y - press.point.y);
-        let r = press.origin;
-        unsafe {
-            // 仅按下时保留原榜单，确认为拖动后再收起。
-            if !press.moved {
-                if dx.abs() < GetSystemMetricsForDpi(SM_CXDRAG, self.dpi)
-                    && dy.abs() < GetSystemMetricsForDpi(SM_CYDRAG, self.dpi)
-                {
-                    return;
-                }
-                press.moved = true;
-                self.dismiss();
-            }
-            let (x, y) = taskbar::drag(
-                at,
-                r.left + dx,
-                r.top + dy,
-                r.right - r.left,
-                r.bottom - r.top,
-            );
-            // 鼠标停住时，轮询不重复移动或提升窗口。
-            let current = rect(self.bar);
-            if current.left == x && current.top == y {
+        // 未越过阈值时保留榜单和原样式，不因指针碰到任务栏边界就开始拖动。
+        if press.preview.is_none() {
+            let start = press.origin.point;
+            if (at.x - start.x).abs() < unsafe { GetSystemMetricsForDpi(SM_CXDRAG, self.dpi) }
+                && (at.y - start.y).abs() < unsafe { GetSystemMetricsForDpi(SM_CYDRAG, self.dpi) }
+            {
                 return;
             }
+        }
+        let dpi = dpi_at(at);
+        let (point, vertical, position) = press.origin.preview(at, dpi);
+        let previous = press.preview.replace(position);
+        let old = previous.unwrap_or(self.settings.position);
+        let in_bar = matches!(position, Position::Taskbar { .. });
+        let switched = in_bar != matches!(old, Position::Taskbar { .. });
+        // 只在入栏或换屏时预热快照，同一任务栏内跨过中点也无需重新查询。
+        if in_bar && (previous.is_none() || switched || old.coordinates() != position.coordinates())
+        {
+            let _ = taskbar::locate(position, dpi);
+        }
+        let deselect = previous.is_none() && self.hide_panel();
+        // 样式、方向或缩放变化时在目标位置一次提交新画面，平移复用现有分层图像。
+        if deselect
+            || switched
+            || self.vertical != vertical
+            || self.dpi != dpi
+            || self.last_bar.is_none()
+        {
+            self.dpi = dpi;
+            self.vertical = vertical;
+            self.paint(point);
+            return;
+        }
+        let current = rect(self.bar);
+        // 鼠标停住或仍在同一吸附位置时，轮询不重复移动或提升窗口。
+        if current.left == point.x && current.top == point.y {
+            return;
+        }
+        unsafe {
             SetWindowPos(
                 self.bar,
                 HWND_TOPMOST,
-                x,
-                y,
+                point.x,
+                point.y,
                 0,
                 0,
                 SWP_NOACTIVATE | SWP_NOSIZE,
@@ -499,8 +550,13 @@ impl App {
             return self.panel.as_ref().map(|_| self.popup);
         }
         // 拖动使用收尾时的真实屏幕位置，跨指标松键或漏收单击不改变选择。
-        if press.moved {
-            self.settle(at);
+        if press.preview.is_some() {
+            // 轮询读不到落点时恢复原偏好，不能误当作菜单的强制悬浮操作。
+            if at.is_some() {
+                self.settle(at);
+            } else {
+                self.layout();
+            }
         }
         None
     }
@@ -803,10 +859,9 @@ mod tests {
     fn only_native_click_selects_matching_metric() {
         for (target, other) in [(Metric::Cpu, Metric::Memory), (Metric::Memory, Metric::Cpu)] {
             let mut press = Press {
-                point: POINT::default(),
-                origin: RECT::default(),
+                origin: taskbar::DragOrigin::default(),
                 target: Some(target),
-                moved: false,
+                preview: None,
                 waiting_up: false,
             };
             assert_eq!(press.clicked(Some(target)), Some(target));
@@ -817,7 +872,7 @@ mod tests {
             assert_eq!(press.clicked(None), None);
 
             let drag = Press {
-                moved: true,
+                preview: Some(Position::Floating { x: 0, y: 0 }),
                 waiting_up: false,
                 ..press
             };
@@ -830,10 +885,9 @@ mod tests {
     #[test]
     fn release_waits_for_native_click_but_not_drag() {
         let mut click = Press {
-            point: POINT::default(),
-            origin: RECT::default(),
+            origin: taskbar::DragOrigin::default(),
             target: Some(Metric::Cpu),
-            moved: false,
+            preview: None,
             waiting_up: false,
         };
         assert!(!click.release_due(true));
@@ -841,7 +895,7 @@ mod tests {
         assert!(click.release_due(false));
 
         let mut drag = Press {
-            moved: true,
+            preview: Some(Position::Floating { x: 0, y: 0 }),
             waiting_up: false,
             ..click
         };
