@@ -17,7 +17,11 @@ use windows_sys::{
         Foundation::*,
         Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST},
         System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
-        UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+        UI::{
+            HiDpi::*,
+            Input::{Ime::ImmDisableIME, KeyboardAndMouse::*},
+            WindowsAndMessaging::*,
+        },
     },
 };
 
@@ -694,6 +698,9 @@ pub fn run() -> Result<(), String> {
             CloseHandle(mutex);
             return Ok(());
         }
+        // 界面无需自由文本输入，颜色对话框只需数字。仅禁用当前界面线程的输入法，
+        // 减少榜单获焦后保留的内存；禁用失败也继续启动。
+        ImmDisableIME(0);
         let bar = create_window(false)?;
         let popup = create_window(true)?;
         let settings = config::load();
