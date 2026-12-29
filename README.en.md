@@ -14,8 +14,8 @@ SiPulse shows CPU and physical memory usage on the Windows taskbar, updated ever
 
 ## Features
 
-- **Lightweight:** A single 420 KiB executable, no installation required.
-- **Low resource use:** SiPulse averaged 0.03% CPU and a 2.7 MiB private working set in a 30-second taskbar test.
+- **Lightweight:** A single 442.5 KiB executable, no installation required.
+- **Low resource use:** SiPulse averaged 0.05% CPU and a 2.4 MiB private working set in a 30-second taskbar test.
 - **Multi-monitor support:** Automatically avoids icons and the notification area on primary and secondary taskbars.
 - **Light and dark themes:** The monitor and process lists follow the Windows theme by default.
 
@@ -23,7 +23,11 @@ SiPulse shows CPU and physical memory usage on the Windows taskbar, updated ever
 
 Double-click `SiPulse.exe`. By default, the monitor appears on the right side of the primary taskbar. Right-click it or its notification area icon to change the position, appearance, or startup settings. Hiding the monitor pauses sampling. Double-click the notification area icon to bring it back.
 
-The interface is in Chinese. Preferences are stored in `HKCU\Software\SiPulse`. Launch at sign-in (`开机自启`) applies to the current user and is off by default. Before moving the executable, turn it off and then re-enable it from the new location.
+On the taskbar, the monitor follows the pointer horizontally as you drag it. When released, it slides into an open space or moves above the taskbar if there’s no room. Drag it off the taskbar to float it, then release it to snap to the nearest edge of the work area.
+
+The interface is in Chinese. SiPulse saves display preferences to `%USERPROFILE%\.SiPulse\settings.bin` when you change them. To reset them, exit SiPulse and delete the `.SiPulse` folder.
+
+Launch at sign-in (`开机自启`) uses a separate Windows startup entry for the current user and is off by default. Turn it off before moving or deleting the executable. After a move, you can re-enable it from the new location.
 
 ## Build from source
 
