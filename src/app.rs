@@ -31,6 +31,8 @@ const CHECK_PANEL: u32 = WM_APP + 22;
 const TICK: usize = 1;
 const PANEL_TIMER: usize = 2;
 const PRESS_TIMER: usize = 3;
+const MOTION_TIMER: usize = 4;
+const SNAPSHOT_WAIT: Duration = Duration::from_millis(300);
 const INTERVAL: Duration = Duration::from_secs(1);
 const FIRST_CPU: Duration = Duration::from_millis(200);
 
@@ -178,6 +180,55 @@ impl Press {
     }
 }
 
+/// 松手后先等目标任务栏的快照，再向固定终点滑动。菜单期间不保留旧时钟。
+enum Motion {
+    Waiting(Instant),
+    Sliding(Slide),
+    Paused,
+}
+
+/// 只移动已绘制的横排窗口，横纵坐标共用同一条缓出曲线。
+struct Slide {
+    from: POINT,
+    to: POINT,
+    start: Instant,
+    duration: Duration,
+}
+
+impl Slide {
+    /// 按移动较远的一轴把时长限制在 120～220 毫秒，原地松手不启动定时器。
+    fn new(from: POINT, to: POINT, start: Instant) -> Option<Self> {
+        let distance = from.x.abs_diff(to.x).max(from.y.abs_diff(to.y));
+        if distance == 0 {
+            return None;
+        }
+        Some(Self {
+            from,
+            to,
+            start,
+            duration: Duration::from_millis(120 + u64::from(distance.min(800) / 8)),
+        })
+    }
+
+    /// 用实际经过时间做三次缓出；消息延迟时直接追上进度，末帧精确落在终点。
+    fn frame(&self, now: Instant) -> (POINT, bool) {
+        let elapsed = now.saturating_duration_since(self.start);
+        if elapsed >= self.duration {
+            return (self.to, true);
+        }
+        let remaining = 1.0 - elapsed.as_secs_f64() / self.duration.as_secs_f64();
+        let weight = remaining * remaining * remaining;
+        let axis = |from: i32, to: i32| {
+            (f64::from(to) + (f64::from(from) - f64::from(to)) * weight).round() as i32
+        };
+        let point = POINT {
+            x: axis(self.from.x, self.to.x),
+            y: axis(self.from.y, self.to.y),
+        };
+        (point, false)
+    }
+}
+
 /// 榜单独占进程采样、排行和刷新时间，收起时一起释放。
 struct Panel {
     metric: Metric,
@@ -216,6 +267,7 @@ struct App {
     last_bar: Option<BarFrame>,
     panel: Option<Panel>,
     press: Option<Press>,
+    motion: Option<Motion>,
     menu_open: bool,
 }
 
@@ -300,6 +352,8 @@ impl App {
 
     /// 字体、工作区等系统设置不完全体现在读数和颜色中，恢复窗口时也强制重绘。
     fn refresh_layout(&mut self) {
+        // 显示器、工作区或任务栏重建后，旧终点和等待中的布局都不再适用。
+        self.stop_motion();
         self.last_bar = None;
         if let Some(panel) = &mut self.panel {
             panel.drawn = None;
@@ -341,14 +395,20 @@ impl App {
             return;
         }
         if !self.settings.visible && self.tray_registered {
+            self.stop_motion();
             self.last_bar = None;
             show(self.bar, false);
             self.dismiss();
             return;
         }
+        // 秒级采样仍在原位刷新，不抢先定位，也不提前取走等待中的快照。
+        if self.motion.is_some() {
+            self.repaint();
+            return;
+        }
         let dpi = dpi_for(self.settings.position);
         self.dpi = dpi;
-        let Some((x, y, vertical)) = taskbar::locate(self.settings.position, dpi) else {
+        let Some(target) = taskbar::locate(self.settings.position, dpi) else {
             self.last_bar = None;
             show(self.bar, false);
             // 任务栏自动隐藏不代表榜单失焦，仍按监控条最后的位置刷新榜单。
@@ -359,8 +419,8 @@ impl App {
             }
             return;
         };
-        self.vertical = vertical;
-        self.paint(POINT { x, y });
+        self.vertical = target.vertical;
+        self.paint(target.point);
     }
 
     /// 每帧只读取一次系统主题，确保监控条和已经打开的榜单同步刷新。
@@ -442,6 +502,8 @@ impl App {
         if unsafe { SetTimer(self.bar, PRESS_TIMER, 16, None) } == 0 {
             return;
         }
+        // 直接接管正在经过的窗口，不先把它移到旧终点。
+        self.stop_motion();
         self.press = Some(Press {
             origin: taskbar::DragOrigin {
                 point,
@@ -511,8 +573,12 @@ impl App {
             self.paint(point);
             return;
         }
+        self.move_bar(point);
+    }
+
+    /// 拖动和滑动共用纯平移，像素坐标未变时不重复提交或提升窗口。
+    fn move_bar(&self, point: POINT) {
         let current = rect(self.bar);
-        // 鼠标停住或仍在同一吸附位置时，轮询不重复移动或提升窗口。
         if current.left == point.x && current.top == point.y {
             return;
         }
@@ -526,6 +592,66 @@ impl App {
                 0,
                 SWP_NOACTIVATE | SWP_NOSIZE,
             );
+        }
+    }
+
+    /// 匹配不到有效快照时保留松手位置，超时才采用常规定位的上移避让点。
+    fn plan_motion(&self, deadline: Instant) -> Option<Motion> {
+        let target = taskbar::locate(self.settings.position, self.dpi)?;
+        let now = Instant::now();
+        if target.pending && now < deadline {
+            return Some(Motion::Waiting(deadline));
+        }
+        let window = rect(self.bar);
+        let from = POINT {
+            x: window.left,
+            y: window.top,
+        };
+        Slide::new(from, target.point, now).map(Motion::Sliding)
+    }
+
+    /// 仅在有等待或滑动时开定时器；创建失败时让随后的常规布局直接完成定位。
+    fn start_motion(&mut self) {
+        let Some(motion) = self.plan_motion(Instant::now() + SNAPSHOT_WAIT) else {
+            return;
+        };
+        if unsafe { SetTimer(self.bar, MOTION_TIMER, 16, None) } != 0 {
+            self.motion = Some(motion);
+        }
+    }
+
+    /// 先清状态再停表，迟到的定时器消息不能恢复已取消的滑动。
+    fn stop_motion(&mut self) -> bool {
+        if self.motion.take().is_none() {
+            return false;
+        }
+        unsafe { KillTimer(self.bar, MOTION_TIMER) };
+        true
+    }
+
+    /// 等待期间只轮询结果通道，滑动期间不再探测任务栏或重绘分层图像。
+    fn tick_motion(&mut self) {
+        match &self.motion {
+            Some(Motion::Waiting(deadline)) => {
+                if Instant::now() < *deadline && !taskbar::snapshot_arrived() {
+                    return;
+                }
+                // 其他屏幕返回的快照不能延长本次等待。
+                if let Some(next) = self.plan_motion(*deadline) {
+                    self.motion = Some(next);
+                } else {
+                    self.stop_motion();
+                    self.layout();
+                }
+            }
+            Some(Motion::Sliding(slide)) => {
+                let (point, done) = slide.frame(Instant::now());
+                self.move_bar(point);
+                if done {
+                    self.stop_motion();
+                }
+            }
+            Some(Motion::Paused) | None => {}
         }
     }
 
@@ -565,7 +691,15 @@ impl App {
     fn settle(&mut self, released: Option<POINT>) {
         let mut settings = self.settings;
         settings.position = taskbar::anchor(rect(self.bar), released);
-        self.apply(settings);
+        // 只有真实落点命中任务栏才滑动；先保存偏好，避免写盘时间吃掉动画。
+        if matches!(settings.position, Position::Taskbar { .. }) {
+            self.settings = settings;
+            self.save();
+            self.start_motion();
+            self.layout();
+        } else {
+            self.apply(settings);
+        }
     }
 
     fn apply(&mut self, settings: Settings) {
@@ -577,7 +711,12 @@ impl App {
             self.sample = self.sampler.sample();
         }
         self.layout();
-        if let Err(error) = config::save(&settings) {
+        self.save();
+    }
+
+    /// 只写入用户选择的偏好，等待、滑动和自动换侧均不另存坐标。
+    fn save(&self) {
+        if let Err(error) = config::save(&self.settings) {
             report(&error);
         }
     }
@@ -596,6 +735,19 @@ impl App {
     /// 退出原生菜单和颜色选择器的消息循环后再应用结果。
     fn finish_menu(&mut self, result: Result<Action, String>) {
         self.menu_open = false;
+        // 未改变位置和显隐时从当前位置重新选空位，不补走菜单打开期间的时间。
+        let resume = self.motion.take().is_some()
+            && match &result {
+                Ok(Action::None) | Err(_) => true,
+                Ok(Action::Apply(settings)) => {
+                    settings.position == self.settings.position
+                        && settings.visible == self.settings.visible
+                }
+                Ok(Action::Float | Action::Exit) => false,
+            };
+        if resume {
+            self.start_motion();
+        }
         match result {
             Ok(Action::None) => self.layout(),
             Ok(Action::Exit) => unsafe { PostQuitMessage(0) },
@@ -617,6 +769,7 @@ impl App {
             WM_TIMER if wp == TICK => self.tick(),
             WM_TIMER if wp == PANEL_TIMER => self.tick_panel(),
             WM_TIMER if wp == PRESS_TIMER => self.poll_press(),
+            WM_TIMER if wp == MOTION_TIMER => self.tick_motion(),
             WM_MOUSEMOVE if self.press.is_some() => self.drag_to(message_point(), false),
             WM_LBUTTONDOWN if !self.menu_open => self.start_press(self.hit(lp)),
             WM_CAPTURECHANGED | WM_CANCELMODE if self.take_press().is_some() => self.layout(),
@@ -671,6 +824,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             return Some(0);
         }
         app.menu_open = true;
+        // 模态消息循环中保持原地刷新，位置或显示环境改变时可直接丢弃暂停标记。
+        if app.stop_motion() {
+            app.motion = Some(Motion::Paused);
+        }
         app.dismiss();
         let settings = app.settings;
         // 不让可变借用跨越 TrackPopupMenu 和 ChooseColorW。
@@ -775,6 +932,7 @@ pub fn run() -> Result<(), String> {
             last_bar: None,
             panel: None,
             press: None,
+            motion: None,
             menu_open: false,
         };
         if SetTimer(bar, TICK, INTERVAL.as_millis() as u32, None) == 0 {
@@ -801,6 +959,7 @@ pub fn run() -> Result<(), String> {
         KillTimer(bar, TICK);
         KillTimer(bar, PANEL_TIMER);
         KillTimer(bar, PRESS_TIMER);
+        KillTimer(bar, MOTION_TIMER);
         shell::remove_icon(bar);
         APP.with(|cell| cell.take());
         DestroyWindow(popup);
@@ -813,6 +972,46 @@ pub fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 原地松手不启动动画；近距离移动较快，跨大半个屏幕时仍在限定时间内完成。
+    #[test]
+    fn slide_duration_is_bounded_and_zero_distance_skips_motion() {
+        let start = Instant::now();
+        let from = POINT { x: -1900, y: 1047 };
+        assert!(Slide::new(from, from, start).is_none());
+        let near = Slide::new(from, POINT { x: -1899, ..from }, start).unwrap();
+        let far = Slide::new(from, POINT { x: -4, ..from }, start).unwrap();
+        assert_eq!(near.duration, Duration::from_millis(120));
+        assert_eq!(far.duration, Duration::from_millis(220));
+    }
+
+    /// 左右移动和上移避让使用相同进度；延迟的定时器必须精确停在终点。
+    #[test]
+    fn slide_eases_out_without_overshooting() {
+        let start = Instant::now();
+        let a = POINT { x: -980, y: 1047 };
+        let b = POINT { x: -180, y: 1007 };
+        for (from, to) in [(a, b), (b, a)] {
+            let slide = Slide::new(from, to, start).unwrap();
+            let mut last = from;
+            for part in 0..=8 {
+                let (p, done) = slide.frame(start + slide.duration * part / 8);
+                assert_eq!(done, part == 8);
+                for (pos, prev, end) in [(p.x, last.x, to.x), (p.y, last.y, to.y)] {
+                    assert!((prev.min(end)..=prev.max(end)).contains(&pos));
+                }
+                // 三次缓出在时间过半时还剩八分之一的距离。
+                if part == 4 {
+                    assert_eq!(p.x.abs_diff(to.x), 100);
+                    assert_eq!(p.y.abs_diff(to.y), 5);
+                }
+                last = p;
+            }
+            let (end, done) = slide.frame(start + Duration::from_secs(1));
+            assert!(done);
+            assert_eq!((last.x, last.y, end.x, end.y), (to.x, to.y, to.x, to.y));
+        }
+    }
 
     /// 首次 CPU 只提前一次刷新；来回切换既不重置等待时间，也不打断有效的秒级采样。
     #[test]

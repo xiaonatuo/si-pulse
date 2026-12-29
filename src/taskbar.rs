@@ -148,24 +148,59 @@ impl Screen {
     }
 }
 
+/// 常规定位直接使用安全位置；仅拖动松手时需要区分等待快照和确认放不下。
+pub struct Placement {
+    pub point: POINT,
+    pub vertical: bool,
+    pub pending: bool,
+}
+
+impl Placement {
+    /// 悬浮、已确认的空位和上移避让都无须等待。
+    fn ready((x, y, vertical): (i32, i32, bool)) -> Self {
+        Self {
+            point: POINT { x, y },
+            vertical,
+            pending: false,
+        }
+    }
+}
+
 /// 定位和避让只使用保存点所在的屏幕，显示器断开时使用最近的可用屏幕。
-pub fn locate(position: Position, dpi: u32) -> Option<(i32, i32, bool)> {
+pub fn locate(position: Position, dpi: u32) -> Option<Placement> {
     let (x, y) = position.coordinates();
     let screen = Screen::at(POINT { x, y })?;
     let Position::Taskbar { right, .. } = position else {
-        return Some(dock(screen.work, x, y, dpi));
+        return Some(Placement::ready(dock(screen.work, x, y, dpi)));
     };
     let (width, height) = render::size(dpi, false);
     let (hwnd, bar) = screen.bar?;
     let visible_height = bar.bottom - bar.top;
+    let mut target = Placement::ready(above(screen.work, width, height, right));
+    // 高度不足时直接上移，不请求无法使用的空位快照。
     if height <= visible_height {
         if let Some(layout) = Layout::read(hwnd, bar, primary(screen.bounds)) {
-            if let Some(x) = READER.with_borrow_mut(|r| r.find_space(layout, width, right)) {
-                return Some((x, bar.top + (visible_height - height) / 2, false));
-            }
+            READER.with_borrow_mut(|reader| {
+                let Some(snapshot) = reader.snapshot(layout) else {
+                    target.pending = true;
+                    return;
+                };
+                // 有效快照没有空位时保留上移位置，不再等第二份结果。
+                if let Some(x) = snapshot.choose(width, right) {
+                    target.point = POINT {
+                        x,
+                        y: bar.top + (visible_height - height) / 2,
+                    };
+                }
+            });
         }
     }
-    Some(above(screen.work, width, height, right))
+    Some(target)
+}
+
+/// 等待期间只查结果通道；收到结果后再按当前屏幕和任务栏布局核对快照。
+pub fn snapshot_arrived() -> bool {
+    READER.with_borrow_mut(Reader::receive)
 }
 
 /// 两侧放不下或布局尚未确认时，贴在目标屏任务栏上方，不覆盖按钮。
@@ -431,18 +466,23 @@ impl Reader {
         }
     }
 
+    /// 非阻塞地保留最新结果，不因等待定时器到期而重复请求采集。
+    fn receive(&mut self) -> bool {
+        let Some(snapshot) = self.results.try_iter().last() else {
+            return false;
+        };
+        self.last = Some(snapshot);
+        true
+    }
+
     /// 布局变化立即作废；布局稳定时低频复查无独立窗口的小组件等控件。
-    fn find_space(&mut self, layout: Layout, width: i32, right: bool) -> Option<i32> {
-        if let Some(snapshot) = self.results.try_iter().last() {
-            self.last = Some(snapshot);
-        }
+    fn snapshot(&mut self, layout: Layout) -> Option<&Snapshot> {
+        self.receive();
         let current = self.last.as_ref().filter(|s| s.layout == layout);
         if current.is_none_or(|s| s.at.elapsed() >= Duration::from_secs(3)) {
             let _ = self.requests.try_send(layout);
         }
-        current
-            .filter(|s| s.at.elapsed() < Duration::from_secs(5))?
-            .choose(width, right)
+        current.filter(|s| s.at.elapsed() < Duration::from_secs(5))
     }
 }
 
@@ -757,6 +797,43 @@ mod tests {
             ..area
         };
         assert_eq!(dock(other, -1, 700, 144), (-72, 622, true));
+    }
+
+    /// 等待帧只收结果，不能重复发起查询；已返回的空快照须与尚无数据区分。
+    #[test]
+    fn waiting_for_a_snapshot_does_not_repeat_the_layout_request() {
+        let layout = Layout {
+            hwnd: 1,
+            x: (0, 1920),
+            y: (1032, 1080),
+            tray: Some((1600, 1920)),
+            tasks: Some((872, 1004)),
+        };
+        let (requests, pending) = sync_channel(1);
+        let (finished, results) = channel();
+        let mut reader = Reader {
+            requests,
+            results,
+            last: None,
+        };
+        assert!(reader.snapshot(layout).is_none());
+        assert!(pending.try_recv().unwrap() == layout);
+        assert!(!reader.receive());
+        assert!(pending.try_recv().is_err());
+        finished
+            .send(Snapshot {
+                layout,
+                at: Instant::now(),
+                gaps: vec![],
+            })
+            .unwrap();
+        assert!(reader.receive());
+        assert_eq!(reader.snapshot(layout).unwrap().choose(140, true), None);
+        assert!(pending.try_recv().is_err());
+        // 换屏后不能把旧屏的无空位结果套用到新屏。
+        let other = Layout { hwnd: 2, ..layout };
+        assert!(reader.snapshot(other).is_none());
+        assert!(pending.try_recv().unwrap() == other);
     }
 
     #[test]
