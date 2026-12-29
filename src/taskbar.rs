@@ -16,7 +16,8 @@ use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetClassNameW, GetForegroundWindow, GetWindowRect, IsWindowVisible,
+    FindWindowExW, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowRect,
+    GetWindowThreadProcessId, IsWindowVisible, WindowFromPoint, GA_ROOT,
 };
 
 const GAP: i32 = 4;
@@ -69,6 +70,14 @@ fn bar_windows(is_primary: bool) -> impl Iterator<Item = HWND> {
     })
 }
 
+/// 主副任务栏同属资源管理器。进程号为零会监听所有进程，查询失败时不能使用。
+pub fn process_id() -> Option<u32> {
+    let hwnd = bar_windows(true).next()?;
+    let mut pid = 0;
+    let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    (thread != 0 && pid != 0).then_some(pid)
+}
+
 /// 菜单选屏只看任务栏窗口归属，不因自动隐藏或全屏遮挡而丢失副屏偏好。
 pub fn has_taskbar(position: Position) -> bool {
     let (x, y) = position.coordinates();
@@ -110,6 +119,17 @@ impl Screen {
         Some(Self { bounds, work, bar })
     }
 
+    /// 只有目标屏的任务栏能遮挡监控条；上移避让后两者仅边缘相接，不算重叠。
+    fn bar_overlaps(&self, hwnd: HWND, window: RECT) -> bool {
+        self.bar.is_some_and(|(target, bar)| {
+            target == hwnd
+                && window.left < bar.right
+                && window.right > bar.left
+                && window.top < bar.bottom
+                && window.bottom > bar.top
+        })
+    }
+
     /// 预览和松手都按真实指针命中可见任务栏，右、下边界不属于窗口。
     fn hit_bar(&self, at: POINT) -> Option<(RECT, Position)> {
         let (_, bar) = self.bar?;
@@ -145,6 +165,33 @@ impl Screen {
         ];
         let (_, x, y) = edges.into_iter().min_by_key(|e| e.0).unwrap();
         Position::Floating { x, y }
+    }
+}
+
+/// 只查原生窗口，不触发空位采集。消息排队期间前台或遮挡关系可能已经改变。
+pub fn foreground_covers_strip(position: Position, foreground: HWND, strip: HWND) -> bool {
+    let Position::Taskbar { x, y, .. } = position else {
+        return false;
+    };
+    let Some(window) = visible_rect(strip) else {
+        return false;
+    };
+    let Some((_, bar)) = Screen::at(POINT { x, y })
+        .filter(|screen| screen.bar_overlaps(foreground, window))
+        .and_then(|screen| screen.bar)
+    else {
+        return false;
+    };
+    // 同一次点击可能多次重排，交叠处已露出监控条时不再置顶。任务栏子窗口按根窗口判断。
+    let point = center(RECT {
+        left: window.left.max(bar.left),
+        top: window.top.max(bar.top),
+        right: window.right.min(bar.right),
+        bottom: window.bottom.min(bar.bottom),
+    });
+    unsafe {
+        GetForegroundWindow() == foreground
+            && GetAncestor(WindowFromPoint(point), GA_ROOT) == foreground
     }
 }
 
@@ -589,6 +636,38 @@ mod tests {
             },
             bar: Some((null_mut(), bottom_bar(bounds, bar).unwrap())),
         }
+    }
+
+    /// 只有实际覆盖监控条的那条任务栏切到前台时才需要恢复层级。
+    #[test]
+    fn only_the_overlapping_taskbar_can_cover_the_strip() {
+        let mut secondary = screen(1920, -1071, 5760, 1089, 1041);
+        let mut handles = [0u8; 2];
+        let [primary, target] = handles.each_mut().map(|h| std::ptr::from_mut(h).cast());
+        secondary.bar.as_mut().unwrap().0 = target;
+        let strip = RECT {
+            left: 5539,
+            top: 1047,
+            right: 5679,
+            bottom: 1083,
+        };
+        assert!(secondary.bar_overlaps(target, strip));
+        assert!(!secondary.bar_overlaps(primary, strip));
+        // 上移避让、相邻屏幕和已隐藏的任务栏都不应触发置顶。
+        let above = RECT {
+            top: 1005,
+            bottom: 1041,
+            ..strip
+        };
+        let adjacent = RECT {
+            left: 1780,
+            right: 1920,
+            ..strip
+        };
+        assert!(!secondary.bar_overlaps(target, above));
+        assert!(!secondary.bar_overlaps(target, adjacent));
+        secondary.bar = None;
+        assert!(!secondary.bar_overlaps(target, strip));
     }
 
     /// 窗口已经被限制在工作区内时，只有松手的真实指针坐标决定是否进栏和左右侧。

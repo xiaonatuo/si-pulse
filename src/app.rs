@@ -7,7 +7,7 @@ use crate::{
     taskbar,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ptr::{null, null_mut},
     time::{Duration, Instant},
 };
@@ -18,6 +18,7 @@ use windows_sys::{
         Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST},
         System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
         UI::{
+            Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK},
             HiDpi::*,
             Input::{Ime::ImmDisableIME, KeyboardAndMouse::*},
             WindowsAndMessaging::*,
@@ -28,6 +29,7 @@ use windows_sys::{
 const CLASS: PCWSTR = w!("SiPulse.Strip");
 const RESTORE: u32 = WM_APP + 21;
 const CHECK_PANEL: u32 = WM_APP + 22;
+const CHECK_TASKBAR: u32 = WM_APP + 23;
 const TICK: usize = 1;
 const PANEL_TIMER: usize = 2;
 const PRESS_TIMER: usize = 3;
@@ -39,6 +41,34 @@ const FIRST_CPU: Duration = Duration::from_millis(200);
 thread_local! {
     // 所有窗口操作都在消息线程内完成，模态菜单重入时不重复借用状态。
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    // 进程外事件回到注册线程，只取监听句柄和投递目标，不借用应用状态。
+    static TASKBAR_HOOK: Cell<Option<(HWINEVENTHOOK, HWND)>> = const { Cell::new(None) };
+}
+
+/// 任务栏切到前台后还会提升层级。只在桌面窗口重排时投递当时的前台窗口。
+unsafe extern "system" fn desktop_reordered(
+    hook: HWINEVENTHOOK,
+    _: u32,
+    hwnd: HWND,
+    object: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    if object != OBJID_CLIENT || hwnd != GetDesktopWindow() {
+        return;
+    }
+    if let Some((_, bar)) = TASKBAR_HOOK.get() {
+        let foreground = GetForegroundWindow();
+        PostMessageW(bar, CHECK_TASKBAR, hook as WPARAM, foreground as LPARAM);
+    }
+}
+
+/// 任务栏重建和退出都在原注册线程注销，已投递的旧事件由消息处理器丢弃。
+fn unhook_taskbar() {
+    if let Some((hook, _)) = TASKBAR_HOOK.take() {
+        unsafe { UnhookWinEvent(hook) };
+    }
 }
 
 /// 报错只在需要用户处理时弹出，定时器错误不反复打断用户。
@@ -110,19 +140,26 @@ fn dpi_at(point: POINT) -> u32 {
     dx.clamp(96, 480)
 }
 
+/// 原地置顶不激活窗口，只有常规显示路径可以附加显示标志。
+fn raise(hwnd: HWND, flags: SET_WINDOW_POS_FLAGS) {
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | flags,
+        );
+    }
+}
+
 /// 显示和刷新本身不激活窗口，只有确认单击后才单独给榜单焦点。
 fn show(hwnd: HWND, visible: bool) {
     unsafe {
         if visible {
-            SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            raise(hwnd, SWP_SHOWWINDOW);
         } else if IsWindowVisible(hwnd) != 0 {
             ShowWindow(hwnd, SW_HIDE);
         }
@@ -275,6 +312,42 @@ impl App {
     /// 自启时 Explorer 可能尚未完成初始化，未注册成功时由定时器继续添加。
     fn register_tray(&mut self) {
         self.tray_registered = shell::add_icon(self.bar, self.tray.0);
+        // 托盘重试时复用已有监听；无法取得任务栏进程或注册失败时仍由秒级布局维护。
+        if TASKBAR_HOOK.get().is_some() {
+            return;
+        }
+        let Some(pid) = taskbar::process_id() else {
+            return;
+        };
+        let hook = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_REORDER,
+                EVENT_OBJECT_REORDER,
+                null_mut(),
+                Some(desktop_reordered),
+                pid,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        };
+        if !hook.is_null() {
+            TASKBAR_HOOK.set(Some((hook, self.bar)));
+        }
+    }
+
+    /// 只恢复可见监控条的层级，不改变榜单焦点，也不干预菜单、拾色和拖动动画。
+    fn check_taskbar(&self, hook: HWINEVENTHOOK, foreground: HWND) {
+        if TASKBAR_HOOK.get() != Some((hook, self.bar))
+            || !self.settings.visible
+            || self.menu_open
+            || self.press.is_some()
+            || self.motion.is_some()
+        {
+            return;
+        }
+        if taskbar::foreground_covers_strip(self.settings.position, foreground, self.bar) {
+            raise(self.bar, 0);
+        }
     }
 
     /// 初次打开只取一次快照，内存可立即显示，CPU 在等待提示期间积累差分。
@@ -777,9 +850,11 @@ impl App {
                 self.restore()
             }
             RESTORE => self.restore(),
+            CHECK_TASKBAR => self.check_taskbar(wp as HWINEVENTHOOK, lp as HWND),
             WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE | WM_THEMECHANGED
             | WM_FONTCHANGE => self.refresh_layout(),
             m if m != 0 && m == self.taskbar_created => {
+                unhook_taskbar();
                 self.register_tray();
                 self.refresh_layout();
             }
@@ -956,6 +1031,7 @@ pub fn run() -> Result<(), String> {
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+        unhook_taskbar();
         KillTimer(bar, TICK);
         KillTimer(bar, PANEL_TIMER);
         KillTimer(bar, PRESS_TIMER);
